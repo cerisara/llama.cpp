@@ -1832,6 +1832,21 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
 }
 
 void llama_model_base::load_ladder_weight() {
+    // inline capture (CAPTURE_ACTIVS) shares the layer index with the ladder and
+    // must be initialised even when no ladder weight is given.
+    capture = getenv("CAPTURE_ACTIVS") != nullptr;
+    {
+        const char * e = getenv("LADDER_LAYER");
+        ladder_layer = e ? atoi(e) : 19;
+        if (ladder_layer < 0 || ladder_layer >= (int) hparams.n_layer()) {
+            ladder_layer = 19;
+        }
+    }
+    if (capture) {
+        fprintf(stderr, "capture: CAPTURE_ACTIVS=%s (l_out-%d + result_norm, "
+                        "written after every ubatch; no callback, no shm)\n",
+                getenv("CAPTURE_ACTIVS"), ladder_layer);
+    }
     const char * path = getenv("LADDER_BIN");
     fprintf(stderr, "load_ladder_weight: LADDER_BIN=%s\n", path ? path : "(unset)");
     if (!path) {
@@ -1886,11 +1901,6 @@ void llama_model_base::load_ladder_weight() {
     ladder_ctx = ctx;
     ladder_buf = buf;
     ladder_w   = w;
-    const char * e = getenv("LADDER_LAYER");
-    ladder_layer = e ? atoi(e) : 19;
-    if (ladder_layer < 0 || ladder_layer >= (int) hparams.n_layer()) {
-        ladder_layer = 19;
-    }
     fprintf(stderr, "ladder: %s (%dx%d f16) on %s, injected at l_out-%d\n\n", path, din, hdim, ggml_backend_buft_name(buft), ladder_layer);
 }
 

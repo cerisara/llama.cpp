@@ -13,13 +13,14 @@ Everything else behaves like normal llama.cpp. All the technical details
 (env vars, file formats, internals, performance, gotchas) are in **AGENTS.md**;
 this page is just how to use it.
 
-## The three modes (four ways to run it)
+## The modes (five ways to run it)
 
 | what you want                                     | mode                      | python needed?       |
 | ------------------------------------------------- | ------------------------- | -------------------- |
 | normal fast server (benchmark, eval, sampling)    | **A — plain**             | no                   |
 | same, with a trained ladder folded into the graph | **A — graph ladder**      | no                   |
 | collect activations to train a ladder             | **B — capture**           | yes (`xllamacpp.py`) |
+| collect activations, but keep the fast server     | **A+ — inline capture**   | no                   |
 | run a ladder without the python round-trip        | **C — native C++ ladder** | no                   |
 
 The build is the same for all of them; the mode is chosen by environment
@@ -83,6 +84,52 @@ layer until python answers, so it must always be started through
 `xllamacpp.py` — a server with a non-empty `layers2save` and no python client
 hangs forever.
 
+### 3b. Capture activations without python (new)
+
+In the `capture_inline` branch (`/home/xtof/git/llama.cpp_inline`, build
+`build_inline/`) you can collect the same rows **while generating normally**:
+no python proxy, no shared memory, no waiting. The server simply writes the
+rows to a file as it goes, so it keeps running at full speed.
+
+```bash
+cd /home/xtof/git/llama.cpp_inline
+: > layers2save                                        # plain mode
+
+DETSON_OFF=1 CAPTURE_ACTIVS=/abs/path/activs.bin \
+    ./build_inline/bin/llama-server -m MODEL.gguf -ngl 99 -c 30000 \
+        --port 8082 --no-webui --no-warmup
+```
+
+Each request appends, to the same file, the prompt's rows and then one row per
+generated token — the exact slice the old capture pipeline keeps (last prompt
+row + one row per generated token + the row predicting `<|im_end|>`). Three
+chunks per step: the token ids, the block-19 rows and the final-norm rows.
+
+Two rules for the client:
+
+* take the file offset **before** sending the request (`ci.mark`), then
+  `ci.read_rollout(ACTIVS, off, n_prompt, tokens)` with the `tokens` returned
+  by `/completion`;
+* do **not** put `<|im_end|>` in the `stop` list: the row that predicts it only
+exists if the server returns it as a token (`stop: ["<|im_start|>"]` is fine).
+
+Rows are stored with a *stored* (uncompressed) deflate: they are float noise,
+so gzip saves only ~7% while costing 40x more CPU. Capturing therefore costs
+about 1% of the generation time.
+
+Reading it back (in `b0.py` or a notebook):
+
+```python
+import capture_inline as ci
+off = ci.mark(ACTIVS)            # before sending the request
+# ... POST /completion ... (no <|im_end|> stop string)
+rec = ci.read_rollout(ACTIVS, off, n_prompt, j["tokens"])
+#   -> prompt_ids, gen_tokens, targets, lrows, nrows, n_gen
+```
+
+`python3 capture_inline_smoke.py` runs a 3-token end-to-end check (CPU by
+default, `NGL=99` for the GPU).
+
 ### 4. Native C++ ladder (no python)
 
 ```bash
@@ -101,7 +148,8 @@ it changes on disk (handy when the policy is being updated between rollouts).
 
 * plain: `DETSON_OFF set: detson callback removed (plain mode)`
 * graph ladder: `ladder: ... (8192x4096 f16) on CUDA0, injected at l_out-19`
-* capture: `capture server ready` / rows written to the `--activs` file
+* capture (python): `capture server ready` / rows written to the `--activs` file
+* inline capture: `capture: CAPTURE_ACTIVS=... (l_out-19 + result_norm, ...)`
 * native ladder: `cppladder: native ladder installed from ... (nodes: ...)`
 
 ## Four things that bite

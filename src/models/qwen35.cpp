@@ -202,7 +202,8 @@ llama_model_qwen35::graph::graph(const llama_model & model, const llm_graph_para
 
         cur = build_cvec(cur, il);
         cb(cur, "l_out", il);
-        if (model.ladder_w && il == model.ladder_layer) {
+        // also needed by the inline capture (CAPTURE_ACTIVS)
+        if ((model.ladder_w || model.capture) && il == model.ladder_layer) {
             ladder_prev = cur;
         }
 
@@ -219,6 +220,15 @@ llama_model_qwen35::graph::graph(const llama_model & model, const llm_graph_para
         ggml_tensor * X = ggml_concat(ctx0, ladder_prev, cur, 0);
         X = ggml_rms_norm(ctx0, X, 0.0f);
         cur = ggml_add(ctx0, ggml_mul_mat(ctx0, model.ladder_w, X), cur);
+    }
+
+    if (model.capture && ladder_prev) {
+        // inline capture (CAPTURE_ACTIVS): result_norm BEFORE the ladder add +
+        // the full l_out-K rows, kept alive via ggml_set_output()
+        ggml_set_output(ladder_prev);
+        ggml_set_output(cur);
+        res->t_capture_lout = ladder_prev;
+        res->t_capture_norm = cur;
     }
 
     cb(cur, "h_nextn", -1);

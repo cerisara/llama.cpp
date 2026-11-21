@@ -58,7 +58,7 @@ Hence the patch. Consumers (do not break their expectations):
   here and in `../researchplm/ladder/cppladder_README.md`). The shared-memory
   handshake internals are documented in §7 below.
 
-## 2. The three runtime modes
+## 2. The runtime modes
 
 The **build is the same for all three** (`build/` and `build_g/` are configured
 identically — diff their `CMakeCache.txt`: only a cosmetic `LLAMA_CURL` entry
@@ -70,20 +70,20 @@ directory**. Selection logic: `tools/server/server.cpp:555-645`
 | #     | name                 | python needed?       | what it does                                               |
 | ----- | -------------------- | -------------------- | ---------------------------------------------------------- |
 | **A** | plain / graph mode   | no                   | plain fast path; ladder optionally in-graph (`LADDER_BIN`) |
+| **A+**| A + inline capture   | no                   | A, plus `CAPTURE_ACTIVS=<path>` dumps rows to disk         |
 | **B** | python capture (shm) | yes (`xllamacpp.py`) | dumps `layers2save` tensors to shm; waits for python       |
 | **C** | native C++ ladder    | no                   | same hook, ladder computed in C++ (no shm/python)          |
 
 Callback functions (see §8): mode B = `detsoncb_share_activs`, mode C =
-`detsoncb_ladder_cpp`.
+`detsoncb_ladder_cpp`. Mode **A+** is *not* a new mode: it is mode A with one
+more env var, no callback, no shm, no python — see the next section.
 
-There is **no 4th mode**. A "pure C++ capture to disk" (no python, no shm) is
-**not implemented** in this tree. The only C++ capture-to-disk code ever
-written is on the old remote branch `a/saveacts` (last commit 2025-11-26), in
-`examples/eval-callback/eval-callback.cpp`: a standalone offline example
-(`llama-eval-callback`, one prompt per run, no HTTP server) that appends
-`int32 ne0, ne1` + raw f32 values to `activs.bin`. It is not merged, not
-maintained, and its format is **not** what `b0.py:ChunkReader` reads. See §8 for
-how to add it properly.
+Historically there was **no** C++ capture-to-disk path in this tree. The only
+such code ever written before was on the old remote branch `a/saveacts` (last
+commit 2025-11-26), in `examples/eval-callback/eval-callback.cpp`: a standalone
+offline example appending `int32 ne0, ne1` + raw f32 values to `activs.bin`,
+format **not** compatible with `b0.py:ChunkReader`. Do not reuse it; branch
+`capture_inline` has a proper implementation (below).
 
 ### Mode A — plain server / in-graph ladder
 
@@ -124,6 +124,75 @@ DETSON_OFF=1 LADDER_BIN=/abs/path/xp_xxx_graph.bin LADDER_LAYER=19 \
 * `DETSON_OFF` is **mandatory** here: without it the eval callback is installed
   unconditionally and the per-node launch/sync overhead makes prefill ~6x
   slower (see §6).
+
+### Mode A+ — inline capture to disk (`CAPTURE_ACTIVS`)
+
+Branch `capture_inline`, worktree `/home/xtof/git/llama.cpp_inline`, build dir
+`build_inline/`. **No eval callback, no shm, no python**: the rows are copied
+from the backend buffer right after the graph compute, so the plain fast path
+(whole-graph launches, CUDA graphs) is preserved.
+
+```bash
+cd /home/xtof/git/llama.cpp_inline
+: > layers2save                                        # plain mode
+DETSON_OFF=1 CAPTURE_ACTIVS=/abs/path/activs.bin \
+  ./build_inline/bin/llama-server -m MODEL.gguf -ngl 99 -c 30000 \
+      --port 8082 --no-webui --no-warmup
+```
+
+Every `llama_decode()` ubatch appends **three** gzip chunks (same framing as
+`xllamacpp.py:ActivsSaver`, so `b0.py:ChunkReader`, `ladder/train.py` and
+`ladder/read_activs.py` read the file unchanged):
+
+| chunk          | shape             | content                                     |
+| -------------- | ----------------- | ------------------------------------------- |
+| `inp_tokens`   | `(1, n)`          | token ids fed to the model, as f32          |
+| `l_out-<K>`    | `(n, n_embd)`     | block-K output rows (`K` = `LADDER_LAYER`)  |
+| `result_norm`  | `(n, n_embd)`     | final norm rows, **before** the ladder add  |
+
+A rollout therefore looks like one or more prefill ubatches (llama-server may
+split the prompt, typically `n-4` then `4`) followed by one ubatch per decoded
+token. `rows[npt-1:]` (with `npt` = prompt length) is exactly the slice
+`b0.py:capture_rollout()` keeps, and `inp_tokens` of the decode ubatches are the
+generated tokens themselves. Because the last sampled token is never decoded,
+the number of rows equals the number of tokens returned by `/completion` -- so
+the request must **not** use the `<|im_end|>` stop string (with it, `im_end` is
+cut from the returned tokens and the row that predicts it is missing). Read it
+back with `capture_inline.py:read_rollout(path, offset, n_prompt, tokens)`
+(offset taken with `capture_inline.mark(path)` **before** the request);
+`capture_inline_smoke.py` is the end-to-end check and `capture_inline_gate.py`
+the numeric one (torch logprobs from the captured `result_norm` vs llama.cpp's
+`n_probs`, max diff 4.6e-3, argmax 24/24 on CPU).
+
+Implementation points:
+
+* `src/llama-graph.h`: `llm_graph_result::t_capture_lout` / `t_capture_norm`
+  (+ getters, reset in `llama-graph.cpp`).
+* `src/models/nemotron-h.cpp` and `src/models/qwen35.cpp`: when
+  `model.capture` is set, the same `l_out-K` hook as the ladder is taken, both
+tensors get `ggml_set_output()` (so the scheduler cannot reuse their buffers)
+and are published on the graph result. The ladder add itself is untouched:
+`result_norm` is captured **before** it.
+* `src/llama-context.cpp`: `capture_ubatch()` (top of the file) — zlib gzip,
+  chunk framing, `ggml_backend_tensor_get()` after compute, `fflush` per ubatch.
+  Called from `llama_context::decode()` right after `process_ubatch()`.
+* `src/llama-model.cpp:load_ladder_weight()`: `capture = getenv("CAPTURE_ACTIVS")
+  != nullptr`, and `LADDER_LAYER` is parsed there even without `LADDER_BIN`.
+* `src/CMakeLists.txt`: `find_package(ZLIB REQUIRED)` +
+  `target_link_libraries(llama PRIVATE ZLIB::ZLIB)`.
+* Only `nemotron_h` / `qwen35` are wired (same limitation as the ladder). With
+  any other arch the server prints `capture: no capture hook in this arch graph`
+  and generates normally.
+* Masked outputs (`inp_out_ids`, `embeddings_nextn_masked`) are skipped: the
+  writer refuses a ubatch whose captured tensors do not have exactly `n_tokens`
+  rows.
+* Cost: one `ggml_backend_tensor_get` (2 x n_embd floats per row, i.e. 32 KB
+  per token) plus a **stored** deflate (`Z_NO_COMPRESSION`) and a write per
+  ubatch. Measured on real rows: gzip level 1 = 16 MB/s for a 1.07x saving, so
+  compressing would cost ~400 ms per 200-token prefill; level 0 runs at
+  650 MB/s (~10 ms). The stream is still a valid gzip, so readers are unchanged.
+  Expect ~1% on decode and ~2% on prefill (no extra device sync: the tensors
+  are read after the compute that already produced the logits).
 
 ### Mode B — python capture via shared memory (the "detson" path)
 
@@ -233,6 +302,7 @@ LADDER_CPP=/abs/path/xp_xxx_cpp.bin \
 | var                 | mode | effect                                                        |
 | ------------------- | ---- | ------------------------------------------------------------- |
 | `DETSON_OFF=1`      | A    | remove the eval callback → plain fast path (no per-node sync) |
+| `CAPTURE_ACTIVS=<p>`| A+   | append `inp_tokens`+`l_out-K`+`result_norm` to `<p>` per ubatch|
 | `LADDER_BIN=<path>` | A    | f16 folded ladder matrix injected in-graph (`'LADW'`)         |
 | `LADDER_LAYER=<n>`  | A    | block whose `l_out-n` feeds the ladder (default 19)           |
 | `LADDER_CPP=<path>` | C    | native C++ ladder weights (`'LADR'`, hot-reload)              |
@@ -248,6 +318,10 @@ LADDER_CPP=/abs/path/xp_xxx_cpp.bin \
   (`llamacppdir + "/build/bin/llama-server"`). Older than `build_g/`.
 * `build_g/` — the graph-mode build used by `b0.py:GraphServer`
   (`LLAMACPP + "build_g/bin/llama-server"`).
+* `build_inline/` — only in the `capture_inline` worktree
+  (`/home/xtof/git/llama.cpp_inline`); same flags as `build_g/`, plus zlib for
+  the `CAPTURE_ACTIVS` writer. Its `llama-server` is
+  `build_inline/bin/llama-server`.
 * Both are thin executables (~17 KB): the code lives in `libllama.so`,
   `libggml*.so` **inside the same build dir**, so the `.so` of a dir must be
   relinked together with its binary.
@@ -282,6 +356,7 @@ LADDER_CPP=/abs/path/xp_xxx_cpp.bin \
 | mode B capture prefill                   | **53 tok/s** (18.7 ms/token)   | ~6.5x slower than graph prefill  |
 | python `LadderHandler`                   | ~280 ms/token                  | shm + 2 semaphores + interpreter |
 | native C++ ladder (9B, other box)        | ~145 ms/token                  | ~100 ms is callback infra        |
+| mode A+ capture (`CAPTURE_ACTIVS`)       | ~+1% decode, ~+2% prefill      | host copy + stored deflate       |
 
 The mode-B slowdown is **not** the python/gzip work: it comes from
 `detsoncb_share_activs` returning `true` for **every** node in the `ask` phase
@@ -366,10 +441,15 @@ work is negligible in comparison (2 activations per prefill, not per token).
 | `tools/server/server.cpp:339`        | `detsoncb_ladder_cpp` (mode C hook)                    |
 | `tools/server/server.cpp:989`        | shutdown sentinel `424242.0f`                          |
 | `tools/server/cppladder_ladder.h`    | `LadderCpp`: load/store/apply, hot-reload              |
-| `src/llama-model.cpp:1834`           | `load_ladder_weight()` (`LADDER_BIN`)                  |
-| `src/llama-model.h:640`              | `ladder_w`, `ladder_ctx`, `ladder_buf`, `ladder_layer` |
+| `src/llama-model.cpp:1834`           | `load_ladder_weight()` (`LADDER_BIN`, `CAPTURE_ACTIVS`)|
+| `src/llama-model.h:640`              | `ladder_w`, `ladder_ctx`, `ladder_buf`, `ladder_layer`, `capture` |
 | `src/models/nemotron-h.cpp:231,328`  | in-graph ladder + `l_out-K` capture                    |
 | `src/models/qwen35.cpp:221,206`      | idem for qwen35                                        |
+| `src/llama-context.cpp:26-200`       | `capture_ubatch()`: gzip chunk writer (mode A+)        |
+| `capture_inline.py`                  | reader for `CAPTURE_ACTIVS` files (`read_rollout`)     |
+| `capture_inline_smoke.py`            | end-to-end check of mode A+ (format, alignment)        |
+| `capture_inline_gate.py`             | numeric check: torch logprobs vs llama.cpp `n_probs`   |
+| `B0_INTEGRATION.md`                  | patch to use mode A+ in `b0.py` (not applied)          |
 | `tools/server/server-context.cpp:43` | `LOGITS_ALL` output limits                             |
 | `xllamacpp.py`                       | shm client, `ActivsSaver`, OpenAI proxy (`/shutdown`)  |
 | `README.xtof.md`                     | layman/user guide (3 modes + commands)                 |
@@ -378,13 +458,11 @@ work is negligible in comparison (2 activations per prefill, not per token).
 
 * **Mode-B `ask` filter** (§6): biggest single win, ~6x on capture, ~40 lines
   guarded by an env var. Would also let capture reach graph-mode prefill speed.
-* **Pure-C++ capture to disk (no python)**: not implemented. Sketch: after the
-  `ask` filter, in the `ask=false` branch of the two matched nodes append a
-  chunk to a file directly in C++ using the same format as `ActivsSaver`
-  (`int32 ndim`, `int32[ndim] shape`, `int32 len(name)`, name, `int64 len(gz)`,
-  gzip(f32)) — or raw f32 plus a sidecar index. That removes shm, semaphores,
-  `xllamacpp.py`, `posix_ipc` and the python thread from the capture path.
-  Do not reuse the old `a/saveacts` format (raw `ne0, ne1` + f32, no names).
+* **Pure-C++ capture to disk (no python)**: implemented on branch
+  `capture_inline` (mode A+, `CAPTURE_ACTIVS`) — see §2. Remaining work: wire
+  it into `b0.py` (replace `CaptureServer` + `capture_rollout()` by
+  `mark()` + `read_rollout()`), and validate numerics against the old
+  mode-B/python path on a few rollouts (same tokens, rows within f16 noise).
 * **Graph-mode ladder is only wired for `nemotron_h` and `qwen35`.** Any other
   arch needs its own two-line patch (capture `cur` at `l_out-K`, add
   `ladder_w @ rms_norm(concat(...))` after `output_norm`).
