@@ -1,9 +1,13 @@
 # Wiring mode A+ (`CAPTURE_ACTIVS`) into `b0.py`
 
-Status: **not applied** — the running experiment uses
-`/home/xtof/git/researchplm/luciole/b0.py` as-is. This file is the ready-to-apply
-patch (≈40 lines) plus the caveats, to be done once the current run is finished
-(or on a copy of the tree).
+Status: **applied** (2026-11-21) in `/home/xtof/git/researchplm/luciole/b0.py`:
+`class InlineServer(GraphServer)` + a one-pass `generate_and_capture()`;
+`GraphServer.complete()` and `sample_rollout()` now return the same dict shape.
+Validated end-to-end with a small run (`--iters 1 --d0-questions 4 ...`): no
+capture failures, 12 rollouts re-generated+captured in 34 s (vs ~7.3 s/rollout
+= generate 3.4 s + capture 3.9 s with the old two-phase path on this box).
+
+This file keeps the patch (for reference / other callers) and the caveats.
 
 The C++ side already exists in this worktree (`capture_inline` branch):
 `src/llama-context.cpp:capture_ubatch()` writes, per `llama_decode()` ubatch,
@@ -46,9 +50,9 @@ class InlineServer(GraphServer):
     def start(self):
         free_port(GRAPH_PORT)
         open(os.path.join(LLAMACPP_INLINE, "layers2save"), "w").close()  # plain
-        with open(ACTIVS, "wb"):      # truncate: one file per iteration
+        with open(ACTIVS_INLINE, "wb"):   # truncate: one file per iteration
             pass
-        env = dict(os.environ, DETSON_OFF="1", CAPTURE_ACTIVS=ACTIVS)
+        env = dict(os.environ, DETSON_OFF="1", CAPTURE_ACTIVS=ACTIVS_INLINE)
         if self.mlp_path:
             subprocess.run([os.path.expanduser("~/envs/transformers/bin/python3"),
                             os.path.join(ROOT, "../ladder/cppladder_export_graph.py"),
@@ -66,7 +70,7 @@ class InlineServer(GraphServer):
         log(f"inline capture server ready in {dt:.0f}s (ladder={self.mlp_path})")
 
     def complete(self, prompt, max_new=MAX_NEW, temperature=TEMP, top_p=TOP_P):
-        off = ci.mark(ACTIVS)                       # BEFORE the request
+        off = ci.mark(ACTIVS_INLINE)                # BEFORE the request
         j = _post_retry(f"http://127.0.0.1:{GRAPH_PORT}/completion", {
             "prompt": prompt, "n_predict": max_new, "temperature": temperature,
             "top_p": top_p, "cache_prompt": False, "return_tokens": True,
@@ -74,7 +78,7 @@ class InlineServer(GraphServer):
             "stop": ["<|im_start|>"], "seed": -1})
         toks = list(j.get("tokens", []))
         ids  = tok_ids(prompt)                      # prompt length
-        rec  = ci.read_rollout(ACTIVS, off, len(ids), toks)
+        rec  = ci.read_rollout(ACTIVS_INLINE, off, len(ids), toks)
         if rec["gen_tokens"] != toks or len(rec["lrows"]) != len(toks):
             raise RuntimeError("capture/response mismatch (%d rows, %d tokens)"
                                % (len(rec["lrows"]), len(toks)))
@@ -140,8 +144,11 @@ len(tokens) - 1`, identical to the old `len(gen) - 1`.
 * **File size.** Rows are written as f32 in a *stored* deflate (uncompressed but
   valid gzip): real rows compress only ~1.07x and gzip level 1 runs at 16 MB/s
   (400 ms per 200-token prefill) vs 650 MB/s at level 0 (~10 ms). So expect
-  ~10 MB per 100-token rollout, ~3 GB per iteration; the file is truncated at
-  each `start()`. Old mode-B files are ~7% smaller, nothing more.
+  ~11 MB per rollout (240-token prompt + 100 generated), ~3.7 GB per iteration;
+  the file is truncated at each `start()`. Old mode-B files are ~7% smaller.
+  `b0.py` therefore keeps it in **`/dev/shm`** (`ACTIVS_INLINE`), not in
+  `logdir/`: writing 11 MB per rollout to the (94%-full) disk would cost
+  ~100 ms/rollout, and the file is only read back by the same process.
 * **Arch.** Only `nemotron_h` / `qwen35` are wired. On any other arch the server
   logs `capture: no capture hook in this arch graph` and generates normally
   (no rows) — the smoke test fails loudly in that case.

@@ -173,9 +173,17 @@ Implementation points:
 tensors get `ggml_set_output()` (so the scheduler cannot reuse their buffers)
 and are published on the graph result. The ladder add itself is untouched:
 `result_norm` is captured **before** it.
-* `src/llama-context.cpp`: `capture_ubatch()` (top of the file) — zlib gzip,
-  chunk framing, `ggml_backend_tensor_get()` after compute, `fflush` per ubatch.
-  Called from `llama_context::decode()` right after `process_ubatch()`.
+* `src/llama-context.cpp`: `capture_ubatch()` (top of the file) — called from
+  `llama_context::decode()` right after `process_ubatch()`. It copies the two
+  row tensors with `ggml_backend_tensor_get_async()` into a **pinned** host
+  buffer (`ggml_backend_dev_host_buffer_type()`, pooled) and queues the ubatch;
+  the chunks are gzip-framed and written later by `capture_flush()`, which is
+  called from `llama_context::synchronize()` — i.e. at the sync the server
+  already does after a prefill and after every decode (before sampling). Doing
+  the read synchronously inside `decode()` instead cost **+26% prefill**,
+  because it drains the GPU and destroys the overlap between CPU-side graph
+  building and GPU compute; the deferred version costs +3% prefill, +0.4%
+  decode (see the bench below).
 * `src/llama-model.cpp:load_ladder_weight()`: `capture = getenv("CAPTURE_ACTIVS")
   != nullptr`, and `LADDER_LAYER` is parsed there even without `LADDER_BIN`.
 * `src/CMakeLists.txt`: `find_package(ZLIB REQUIRED)` +
@@ -186,13 +194,12 @@ and are published on the graph result. The ladder add itself is untouched:
 * Masked outputs (`inp_out_ids`, `embeddings_nextn_masked`) are skipped: the
   writer refuses a ubatch whose captured tensors do not have exactly `n_tokens`
   rows.
-* Cost: one `ggml_backend_tensor_get` (2 x n_embd floats per row, i.e. 32 KB
-  per token) plus a **stored** deflate (`Z_NO_COMPRESSION`) and a write per
-  ubatch. Measured on real rows: gzip level 1 = 16 MB/s for a 1.07x saving, so
-  compressing would cost ~400 ms per 200-token prefill; level 0 runs at
-  650 MB/s (~10 ms). The stream is still a valid gzip, so readers are unchanged.
-  Expect ~1% on decode and ~2% on prefill (no extra device sync: the tensors
-  are read after the compute that already produced the logits).
+* Cost (measured on the Titan X with `capture_inline_bench.py`, 291-token
+  prompt / 61 generated tokens): **+3.1% prefill, +0.4% decode, +0% wall**.
+  Breakdown per ubatch: async copy 16.8 MB at ~1.2 GB/s (14 ms), stored deflate
+  + write 16.8 MB at ~430 MB/s (39 ms) — both off the critical path.
+  Compressing would be pointless: gzip level 1 runs at 16 MB/s and saves only
+  1.07x, i.e. ~400 ms per 200-token prefill. `CAPTURE_PROF=1` prints the timings.
 
 ### Mode B — python capture via shared memory (the "detson" path)
 
@@ -303,6 +310,7 @@ LADDER_CPP=/abs/path/xp_xxx_cpp.bin \
 | ------------------- | ---- | ------------------------------------------------------------- |
 | `DETSON_OFF=1`      | A    | remove the eval callback → plain fast path (no per-node sync) |
 | `CAPTURE_ACTIVS=<p>`| A+   | append `inp_tokens`+`l_out-K`+`result_norm` to `<p>` per ubatch|
+| `CAPTURE_PROF=1`    | A+   | print per-ubatch capture timings on stderr                  |
 | `LADDER_BIN=<path>` | A    | f16 folded ladder matrix injected in-graph (`'LADW'`)         |
 | `LADDER_LAYER=<n>`  | A    | block whose `l_out-n` feeds the ladder (default 19)           |
 | `LADDER_CPP=<path>` | C    | native C++ ladder weights (`'LADR'`, hot-reload)              |
@@ -449,7 +457,8 @@ work is negligible in comparison (2 activations per prefill, not per token).
 | `capture_inline.py`                  | reader for `CAPTURE_ACTIVS` files (`read_rollout`)     |
 | `capture_inline_smoke.py`            | end-to-end check of mode A+ (format, alignment)        |
 | `capture_inline_gate.py`             | numeric check: torch logprobs vs llama.cpp `n_probs`   |
-| `B0_INTEGRATION.md`                  | patch to use mode A+ in `b0.py` (not applied)          |
+| `capture_inline_bench.py`            | capture ON/OFF timings (prefill/decode overhead)       |
+| `B0_INTEGRATION.md`                  | how mode A+ is wired into `b0.py` (applied)            |
 | `tools/server/server-context.cpp:43` | `LOGITS_ALL` output limits                             |
 | `xllamacpp.py`                       | shm client, `ActivsSaver`, OpenAI proxy (`/shutdown`)  |
 | `README.xtof.md`                     | layman/user guide (3 modes + commands)                 |
@@ -459,10 +468,12 @@ work is negligible in comparison (2 activations per prefill, not per token).
 * **Mode-B `ask` filter** (§6): biggest single win, ~6x on capture, ~40 lines
   guarded by an env var. Would also let capture reach graph-mode prefill speed.
 * **Pure-C++ capture to disk (no python)**: implemented on branch
-  `capture_inline` (mode A+, `CAPTURE_ACTIVS`) — see §2. Remaining work: wire
-  it into `b0.py` (replace `CaptureServer` + `capture_rollout()` by
-  `mark()` + `read_rollout()`), and validate numerics against the old
-  mode-B/python path on a few rollouts (same tokens, rows within f16 noise).
+  `capture_inline` (mode A+, `CAPTURE_ACTIVS`) — see §2, and **used by
+  `b0.py:InlineServer`** (luciole), which replaced the two-phase
+  generate-then-teacher-force loop by one pass. Validated: numeric gate
+  (max |torch - llama.cpp| 1.2e-3, argmax 24/24) and a full small `b0.py run`.
+  Still open: compare `l_out-19` row-by-row against the old mode-B file on the
+  same tokens (KV type must match: q8_0 in both).
 * **Graph-mode ladder is only wired for `nemotron_h` and `qwen35`.** Any other
   arch needs its own two-line patch (capture `cur` at `l_out-K`, add
   `ladder_w @ rms_norm(concat(...))` after `output_norm`).
