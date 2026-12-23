@@ -186,6 +186,78 @@ def read_rollout(path, offset, n_prompt, gen_tokens, im_end=IM_END):
     }
 
 
+# ------------------------------------------------- full-sequence rollout
+def read_rollout_full(path, offset=0, im_end=IM_END):
+    """Rebuild one rollout from the chunks appended after `offset`, using ONLY
+    the token ids the C++ capture wrote for each ubatch (`inp_tokens`): no
+    /tokenize call, no /completion `tokens` array.
+
+    llama-server decodes a 2-token all-zero probe for the graph reservation
+    once at startup; that triple is dropped.  The prompt is every ubatch up to
+    the LAST ubatch with more than one token (the server splits the prompt into
+    n-4 then 4); the decode ubatches hold exactly one token each and are the
+    generated tokens that were fed back, i.e. all but the final <|im_end|>
+    (which is sampled but never decoded).
+
+    Returns the WHOLE sequence (prompt + generated), so the ladder can attend
+    over the question:
+      prompt_ids : (npt,)          prompt ids (from the callback)
+      gen_tokens : (n_gen+1,)      fed-back tokens + im_end
+      targets    : (npt+n_gen,)    ids[1:] + [im_end]  (one per row)
+      lrows      : (npt+n_gen, d)  ALL l_out-19 rows (prompt + decode)
+      nrows      : (npt+n_gen, d)  ALL result_norm rows (prompt + decode)
+      n_prompt   : npt
+      n_gen      : n_gen           generated tokens excluding im_end
+      gen_start  : npt-1           first row that predicts a generated token
+      loss_mask  : (npt+n_gen,)    True on the n_gen+1 generated rows
+    """
+    triples = read_triples(path, offset)
+    if not triples:
+        raise RuntimeError("no chunks appended since offset %d" % offset)
+    # drop the graph-reservation probe (all-zero, <=2 tokens, once per server)
+    triples = [t for t in triples
+               if not (len(t["tokens"]) <= 2
+                       and int(np.abs(t["tokens"]).sum()) == 0)]
+    if not triples:
+        raise RuntimeError("only the graph-reservation probe since offset %d"
+                           % offset)
+    # the prefill ends at the LAST ubatch with >1 token; every later ubatch is
+    # a single fed-back generated token
+    last = 0
+    for i, t in enumerate(triples):
+        if len(t["tokens"]) > 1:
+            last = i
+    pre, dec = triples[:last + 1], triples[last + 1:]
+
+    prompt_ids = np.concatenate([t["tokens"] for t in pre]).astype(np.int64)
+    fed = np.array([int(t["tokens"][0]) for t in dec], dtype=np.int64)
+    ids = np.concatenate([prompt_ids, fed])
+    targets = np.concatenate([ids[1:], np.array([im_end], dtype=np.int64)])
+    lrows = np.concatenate([t["lout"] for t in pre + dec], axis=0)
+    nrows = np.concatenate([t["norm"] for t in pre + dec], axis=0)
+    npt, ngen = len(prompt_ids), len(fed)
+    if len(lrows) != len(targets):
+        raise RuntimeError("row/target mismatch: %d rows, %d targets "
+                           "(prefill ubatches %s)"
+                           % (len(lrows), len(targets),
+                              [len(t["tokens"]) for t in pre]))
+    gen_start = max(npt - 1, 0)
+    mask = np.zeros(len(targets), dtype=bool)
+    mask[gen_start:gen_start + ngen + 1] = True
+    return {
+        "prompt_ids": [int(t) for t in prompt_ids],
+        "gen_tokens": [int(t) for t in fed] + [int(im_end)],
+        "targets":    [int(t) for t in targets],
+        "lrows":      lrows.astype(np.float16),
+        "nrows":      nrows.astype(np.float16),
+        "n_prompt":   int(npt),
+        "n_gen":      int(ngen),
+        "gen_start":  int(gen_start),
+        "loss_mask":  mask,
+        "n_prefill_ub": len(pre),
+    }
+
+
 # --------------------------------------------------------------------- CLI
 def main():
     ap = argparse.ArgumentParser(description=__doc__,

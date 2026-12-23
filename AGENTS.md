@@ -67,12 +67,12 @@ contents of the file `layers2save` **in the process' current working
 directory**. Selection logic: `tools/server/server.cpp:555-645`
 (`llama_server()`).
 
-| #     | name                 | python needed?       | what it does                                               |
-| ----- | -------------------- | -------------------- | ---------------------------------------------------------- |
-| **A** | plain / graph mode   | no                   | plain fast path; ladder optionally in-graph (`LADDER_BIN`) |
-| **A+**| A + inline capture   | no                   | A, plus `CAPTURE_ACTIVS=<path>` dumps rows to disk         |
-| **B** | python capture (shm) | yes (`xllamacpp.py`) | dumps `layers2save` tensors to shm; waits for python       |
-| **C** | native C++ ladder    | no                   | same hook, ladder computed in C++ (no shm/python)          |
+| #      | name                 | python needed?       | what it does                                               |
+| ------ | -------------------- | -------------------- | ---------------------------------------------------------- |
+| **A**  | plain / graph mode   | no                   | plain fast path; ladder optionally in-graph (`LADDER_BIN`) |
+| **A+** | A + inline capture   | no                   | A, plus `CAPTURE_ACTIVS=<path>` dumps rows to disk         |
+| **B**  | python capture (shm) | yes (`xllamacpp.py`) | dumps `layers2save` tensors to shm; waits for python       |
+| **C**  | native C++ ladder    | no                   | same hook, ladder computed in C++ (no shm/python)          |
 
 Callback functions (see §8): mode B = `detsoncb_share_activs`, mode C =
 `detsoncb_ladder_cpp`. Mode **A+** is *not* a new mode: it is mode A with one
@@ -144,11 +144,11 @@ Every `llama_decode()` ubatch appends **three** gzip chunks (same framing as
 `xllamacpp.py:ActivsSaver`, so `b0.py:ChunkReader`, `ladder/train.py` and
 `ladder/read_activs.py` read the file unchanged):
 
-| chunk          | shape             | content                                     |
-| -------------- | ----------------- | ------------------------------------------- |
-| `inp_tokens`   | `(1, n)`          | token ids fed to the model, as f32          |
-| `l_out-<K>`    | `(n, n_embd)`     | block-K output rows (`K` = `LADDER_LAYER`)  |
-| `result_norm`  | `(n, n_embd)`     | final norm rows, **before** the ladder add  |
+| chunk         | shape         | content                                    |
+| ------------- | ------------- | ------------------------------------------ |
+| `inp_tokens`  | `(1, n)`      | token ids fed to the model, as f32         |
+| `l_out-<K>`   | `(n, n_embd)` | block-K output rows (`K` = `LADDER_LAYER`) |
+| `result_norm` | `(n, n_embd)` | final norm rows, **before** the ladder add |
 
 A rollout therefore looks like one or more prefill ubatches (llama-server may
 split the prompt, typically `n-4` then `4`) followed by one ubatch per decoded
@@ -306,19 +306,19 @@ LADDER_CPP=/abs/path/xp_xxx_cpp.bin \
 
 ## 3. Environment variable reference
 
-| var                 | mode | effect                                                        |
-| ------------------- | ---- | ------------------------------------------------------------- |
-| `DETSON_OFF=1`      | A    | remove the eval callback → plain fast path (no per-node sync) |
-| `CAPTURE_ACTIVS=<p>`| A+   | append `inp_tokens`+`l_out-K`+`result_norm` to `<p>` per ubatch|
-| `CAPTURE_PROF=1`    | A+   | print per-ubatch capture timings on stderr                  |
-| `LADDER_BIN=<path>` | A    | f16 folded ladder matrix injected in-graph (`'LADW'`)         |
-| `LADDER_LAYER=<n>`  | A    | block whose `l_out-n` feeds the ladder (default 19)           |
-| `LADDER_CPP=<path>` | C    | native C++ ladder weights (`'LADR'`, hot-reload)              |
-| `LOGITS_ALL=1`      | B    | request logits/rows for every prefill token                   |
-| `TOKNOD=<node>`     | B    | additionally dump a matching input tensor                     |
-| `SAVE_EMB=<node>`   | B    | dump the unembedding matrix to `detembeds.bin` (`-ngl 0`)     |
-| `NTOKS=<n>`         | B    | fixed `n_predict` in `xllamacpp.py` serve mode                |
-| `LADDER_GRAPH`      | A    | python-side flag → `xllamacpp.py` uses `NoopHandler`          |
+| var                  | mode | effect                                                          |
+| -------------------- | ---- | --------------------------------------------------------------- |
+| `DETSON_OFF=1`       | A    | remove the eval callback → plain fast path (no per-node sync)   |
+| `CAPTURE_ACTIVS=<p>` | A+   | append `inp_tokens`+`l_out-K`+`result_norm` to `<p>` per ubatch |
+| `CAPTURE_PROF=1`     | A+   | print per-ubatch capture timings on stderr                      |
+| `LADDER_BIN=<path>`  | A    | f16 folded ladder matrix injected in-graph (`'LADW'`)           |
+| `LADDER_LAYER=<n>`   | A    | block whose `l_out-n` feeds the ladder (default 19)             |
+| `LADDER_CPP=<path>`  | C    | native C++ ladder weights (`'LADR'`, hot-reload)                |
+| `LOGITS_ALL=1`       | B    | request logits/rows for every prefill token                     |
+| `TOKNOD=<node>`      | B    | additionally dump a matching input tensor                       |
+| `SAVE_EMB=<node>`    | B    | dump the unembedding matrix to `detembeds.bin` (`-ngl 0`)       |
+| `NTOKS=<n>`          | B    | fixed `n_predict` in `xllamacpp.py` serve mode                  |
+| `LADDER_GRAPH`       | A    | python-side flag → `xllamacpp.py` uses `NoopHandler`            |
 
 ## 4. Build layout and rebuild rules
 
@@ -442,26 +442,26 @@ work is negligible in comparison (2 activations per prefill, not per token).
 
 ## 8. Where the code is
 
-| file                                 | content                                                |
-| ------------------------------------ | ------------------------------------------------------ |
-| `tools/server/server.cpp:555-645`    | detson block: shm/sems, `layers2save`, env selection   |
-| `tools/server/server.cpp:121`        | `detsoncb_share_activs` (mode B hook)                  |
-| `tools/server/server.cpp:339`        | `detsoncb_ladder_cpp` (mode C hook)                    |
-| `tools/server/server.cpp:989`        | shutdown sentinel `424242.0f`                          |
-| `tools/server/cppladder_ladder.h`    | `LadderCpp`: load/store/apply, hot-reload              |
-| `src/llama-model.cpp:1834`           | `load_ladder_weight()` (`LADDER_BIN`, `CAPTURE_ACTIVS`)|
+| file                                 | content                                                           |
+| ------------------------------------ | ----------------------------------------------------------------- |
+| `tools/server/server.cpp:555-645`    | detson block: shm/sems, `layers2save`, env selection              |
+| `tools/server/server.cpp:121`        | `detsoncb_share_activs` (mode B hook)                             |
+| `tools/server/server.cpp:339`        | `detsoncb_ladder_cpp` (mode C hook)                               |
+| `tools/server/server.cpp:989`        | shutdown sentinel `424242.0f`                                     |
+| `tools/server/cppladder_ladder.h`    | `LadderCpp`: load/store/apply, hot-reload                         |
+| `src/llama-model.cpp:1834`           | `load_ladder_weight()` (`LADDER_BIN`, `CAPTURE_ACTIVS`)           |
 | `src/llama-model.h:640`              | `ladder_w`, `ladder_ctx`, `ladder_buf`, `ladder_layer`, `capture` |
-| `src/models/nemotron-h.cpp:231,328`  | in-graph ladder + `l_out-K` capture                    |
-| `src/models/qwen35.cpp:221,206`      | idem for qwen35                                        |
-| `src/llama-context.cpp:26-200`       | `capture_ubatch()`: gzip chunk writer (mode A+)        |
-| `capture_inline.py`                  | reader for `CAPTURE_ACTIVS` files (`read_rollout`)     |
-| `capture_inline_smoke.py`            | end-to-end check of mode A+ (format, alignment)        |
-| `capture_inline_gate.py`             | numeric check: torch logprobs vs llama.cpp `n_probs`   |
-| `capture_inline_bench.py`            | capture ON/OFF timings (prefill/decode overhead)       |
-| `B0_INTEGRATION.md`                  | how mode A+ is wired into `b0.py` (applied)            |
-| `tools/server/server-context.cpp:43` | `LOGITS_ALL` output limits                             |
-| `xllamacpp.py`                       | shm client, `ActivsSaver`, OpenAI proxy (`/shutdown`)  |
-| `README.xtof.md`                     | layman/user guide (3 modes + commands)                 |
+| `src/models/nemotron-h.cpp:231,328`  | in-graph ladder + `l_out-K` capture                               |
+| `src/models/qwen35.cpp:221,206`      | idem for qwen35                                                   |
+| `src/llama-context.cpp:26-200`       | `capture_ubatch()`: gzip chunk writer (mode A+)                   |
+| `capture_inline.py`                  | reader for `CAPTURE_ACTIVS` files (`read_rollout`)                |
+| `capture_inline_smoke.py`            | end-to-end check of mode A+ (format, alignment)                   |
+| `capture_inline_gate.py`             | numeric check: torch logprobs vs llama.cpp `n_probs`              |
+| `capture_inline_bench.py`            | capture ON/OFF timings (prefill/decode overhead)                  |
+| `B0_INTEGRATION.md`                  | how mode A+ is wired into `b0.py` (applied)                       |
+| `tools/server/server-context.cpp:43` | `LOGITS_ALL` output limits                                        |
+| `xllamacpp.py`                       | shm client, `ActivsSaver`, OpenAI proxy (`/shutdown`)             |
+| `README.xtof.md`                     | layman/user guide (3 modes + commands)                            |
 
 ## 9. Known issues / possible next steps
 
