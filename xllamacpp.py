@@ -392,11 +392,24 @@ def initLlamacpp(llamacppdir, activsHandler, modnom):
 
     sm = SharedMem(activsHandler, listening_event)
     sm.start()
-    runner = AsyncScriptRunner(llamacppdir+"/build/bin/llama-server","-m",modnom,"--no-ui",
-                               "--no-warmup","--ctx-size","30000","--cache-ram", "0",
-                               "--cache-type-k", "q8_0", "--cache-type-v", "q8_0",
-                               "--port", PORT, *build_opts(modnom),
-                               notify_event=listening_event)
+    # respect a CPU quota: llama.cpp otherwise spawns one thread per physical
+    # core of the node, which is catastrophic when the job only owns a few CPUs
+    extra = []
+    nt = os.environ.get("LLAMA_THREADS")
+    if nt:
+        extra = ["--threads", nt, "--threads-batch", nt]
+    srv = llamacppdir + "/build/bin/llama-server"
+    srv_args = ["-m", modnom, "--no-ui", "--no-warmup", "--ctx-size", "30000",
+                "--cache-ram", "0", "--cache-type-k", "q8_0",
+                "--cache-type-v", "q8_0", "--port", PORT, *extra,
+                *build_opts(modnom)]
+    if os.environ.get("LLAMA_GDB"):
+        # diagnostic mode: run llama-server under gdb and print a backtrace
+        runner = AsyncScriptRunner("gdb", "-batch", "-ex", "run", "-ex", "bt",
+                                   "--args", srv, *srv_args,
+                                   notify_event=listening_event)
+    else:
+        runner = AsyncScriptRunner(srv, *srv_args, notify_event=listening_event)
     # llama.cpp does not print "all slots are idle" with --no-warmup; it prints
     # "llama_server: listening on http://..." when it is really ready. While
     # waiting we keep the SharedMem thread running, so any activations that
@@ -563,6 +576,118 @@ class LadderHandler:
         y[-1] = out.astype(np.float32)
         return y
 
+    def reset(self):
+        self.prev = None
+
+
+class SeqLadderHandler:
+    # runs the richer mini-transformer ladder (seq_ladder.SeqLadder: 2 layers of
+    # causal self-attention + cross-attention to the LLM rows, MLP, residuals)
+    # in python/torch, one time step at a time with KV caches.
+    # Device: SEQLADDER_DEVICE (default "cpu"; set to "cuda" to run the ladder
+    # on the same GPU as llama-server).  A CPU step of this tiny model takes
+    # ~16 ms on a quiet node but can become >1 s on a heavily shared node, which
+    # makes the whole rollout 50-100x slower; the GPU path removes that
+    # dependency (the ladder is only 20M params, it fits next to llama-server).
+    # The state dict saved by seq_ladder.save_ladder() is a dict with "cfg" and
+    # "state", which distinguishes it from the legacy MLP state dict.
+    # The ladder is NOT folded into the ggml graph: llama-server stays plain and
+    # every forward pass is intercepted through shared memory as before.
+    def __init__(self, mlpfile, ckpt=None):
+        import torch
+        sys.path.insert(0, os.environ.get("LADDER_DIR", os.getcwd()))
+        from seq_ladder import SeqLadder, SeqLadderState
+        self.torch = torch
+        self.SeqLadderState = SeqLadderState
+        self.device = os.environ.get("SEQLADDER_DEVICE", "cpu")
+        if self.device.startswith("cuda") and not torch.cuda.is_available():
+            print("SEQLADDER_DEVICE=" + self.device +
+                  " but CUDA is unavailable -> falling back to cpu", flush=True)
+            self.device = "cpu"
+        ckpt = ckpt if ckpt is not None else torch.load(mlpfile, map_location="cpu")
+        self.ladder = SeqLadder(**ckpt["cfg"])
+        self.ladder.load_state_dict(ckpt["state"])
+        self.ladder.to(self.device)
+        self.ladder.eval()
+        self.state = None
+        self.prev = None
+        self.n = 0
+        self.verbose = os.environ.get("SEQLADDER_VERBOSE", "0") != "0"
+        print("seq ladder loaded: cfg=" + str(self.ladder.cfg) +
+              " device=" + self.device, flush=True)
+
+    def reset(self):
+        self.state = None
+        self.prev = None
+
+    def processActivations(self, actbig, i, node_name=""):
+        actbig = np.asarray(actbig, dtype=np.float32)
+
+        if node_name == layers[-2]:
+            # keep ALL rows of the l_out-19 ubatch (the whole prompt on the
+            # prefill, a single row on each decode step): the ladder must
+            # attend over the question, not only over the last prompt token.
+            self.prev = actbig.copy()
+            return None
+        if node_name != layers[-1]:
+            return None
+        if self.prev is None:
+            return None
+
+        # serveOpenAI calls reset() before EVERY relayed rollout, so a fresh
+        # state is created on the first ubatch of the request.  A prompt may
+        # be split into several prefill ubatches (typically n-4 then 4): they
+        # are CONTINUATIONS of the same sequence, so only reset when the state
+        # is None (after reset()); every ubatch then appends its rows to the
+        # KV caches, exactly like the training forward over the full sequence.
+        if self.state is None:
+            self.state = self.SeqLadderState(self.ladder)
+        T = actbig.shape[0]
+        bias = None
+        with self.torch.no_grad():
+            # move the whole ubatch to the ladder device in one H2D copy, then
+            # feed the rows one time step at a time (KV caches stay on device)
+            prev_t = self.torch.from_numpy(
+                np.ascontiguousarray(self.prev)).to(self.device)
+            act_t = self.torch.from_numpy(
+                np.ascontiguousarray(actbig)).to(self.device)
+            for j in range(T):
+                bias = self.ladder.step(prev_t[j], act_t[j], self.state)
+        bias_np = bias.detach().to("cpu").numpy()
+        # inject the bias at the LAST row of this ubatch: for a prefill
+        # continuation the earlier rows' logits are discarded, but the last
+        # row of the final prefill ubatch predicts the first generated token.
+        y = actbig.copy()
+        y[-1] = (actbig[-1] + bias_np).astype(np.float32)
+        self.prev = None
+        self.n += T
+        if self.verbose:
+            print("seq ladder ubatch " + str(T) + " rows, bias_norm=" +
+                  str(float(np.linalg.norm(bias_np))), flush=True)
+        return y
+
+
+def make_handler(ladder_file, activs_outfile):
+    # pick the handler from the checkpoint format: {"cfg","state"} -> the new
+    # seq ladder; anything else -> the legacy gated-MLP ladder.
+    if os.environ.get("LADDER_CPP") or os.environ.get("LADDER_GRAPH"):
+        print("cppladder: ladder active natively in C++ -> python handler skipped",
+              flush=True)
+        base = NoopHandler()
+    elif ladder_file is None:
+        base = NoopHandler()
+    else:
+        import torch
+        try:
+            ckpt = torch.load(ladder_file, map_location="cpu")
+        except Exception:
+            ckpt = None
+        if isinstance(ckpt, dict) and "cfg" in ckpt and "state" in ckpt:
+            base = SeqLadderHandler(ladder_file, ckpt)
+        else:
+            base = LadderHandler(ladder_file)
+    return SaveActivsHandler(base, activs_outfile) if activs_outfile else base
+
 
 def runLadderOnFile(prompts_file, mlpfile, modnom):
     handler = LadderHandler(mlpfile)
@@ -658,6 +783,9 @@ class NoopHandler:
     def processActivations(self, actbig, i, node_name=""):
         return None
 
+    def reset(self):
+        pass
+
 class SaveActivsHandler:
     # wraps any handler and additionally streams every activation to disk in the
     # same on-disk format as ActivsSaver, so serving also produces an activations file
@@ -670,6 +798,10 @@ class SaveActivsHandler:
             self.saver.save_one(actbig, node_name)
         return self.inner.processActivations(actbig, i, node_name)
 
+    def reset(self):
+        if hasattr(self.inner, "reset"):
+            self.inner.reset()
+
     def close(self):
         self.saver.close()
 
@@ -677,19 +809,9 @@ def serveOpenAI(modnom, ladder_file=None, host="127.0.0.1", port=8258, activs_ou
     # serve a local minimal OpenAI-compatible endpoint on the given LLM,
     # modified by the ladder MLP when one is given; when activs_outfile is set,
     # every activation is also saved to disk just like saveActivations does
-    if os.environ.get("LADDER_CPP") or os.environ.get("LADDER_GRAPH"):
-        # cppladder: the ladder runs natively inside llama-server (callback mode
-        # via LADDER_CPP, or folded into the compute graph via LADDER_BIN +
-        # DETSON_OFF=1); the python handler must stay out of the loop (and would
-        # never see activations anyway, since neither path uses shared memory).
-        print("cppladder: ladder active natively in C++ "
-              "(%s) -> python handler skipped"
-              % ("graph" if os.environ.get("LADDER_GRAPH") else "callback"),
-              flush=True)
-        base = NoopHandler()
-    else:
-        base = LadderHandler(ladder_file) if ladder_file is not None else NoopHandler()
-    handler = SaveActivsHandler(base, activs_outfile) if activs_outfile else base
+    # cppladder (LADDER_CPP / LADDER_GRAPH) runs natively in llama-server; the
+    # legacy gated-MLP and the new seq ladder both run in python via shared memory
+    handler = make_handler(ladder_file, activs_outfile)
     sharedRAM, procCPP = initLlamacpp("./", handler, modnom)
 
     import json
@@ -774,6 +896,9 @@ def serveOpenAI(modnom, ladder_file=None, host="127.0.0.1", port=8258, activs_ou
             req = self._req()
             # print("DEBUG full prompt",str(req))
             with serial:
+                # every rollout starts a fresh sequence: clear the ladder KV caches
+                if hasattr(handler, "reset"):
+                    handler.reset()
                 # relay the client payload as-is to llama-server's OpenAI endpoint.
                 # llama.cpp understands the OpenAI chat/completion format natively,
                 # so we forward the json unchanged instead of reconstructing it here

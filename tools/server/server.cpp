@@ -119,7 +119,36 @@ static void detson_send_tensor(const char * name, uint8_t * data, ggml_type type
 }
 
 static bool detsoncb_share_activs(struct ggml_tensor * t, bool ask, void * user_data) {
-    if (ask) return true; // Always retrieve data
+    if (ask) {
+        // Only force a scheduler split/sync for the tensors we actually need.
+        // Returning true for EVERY node made the scheduler compute the graph
+        // one node at a time with a synchronize after each (the eval-callback
+        // path in ggml_backend_sched), which dominated the capture cost:
+        // ~230 ms/token instead of ~10 ms/token. With false for the rest, the
+        // backend computes long runs (CUDA graphs) and only stops at the two
+        // matched nodes.
+        // TOKNOD: only the node that CONSUMES the token tensor (usually the
+        // embedding get_rows) has to be evaluated on its own, so its src is
+        // sent with the token ids. Returning true for EVERY node (the old
+        // TOKNOD path) serialized the whole graph (~230 ms/token).
+        if (toknod != NULL) {
+            for (int k = 0; k < GGML_MAX_SRC; k++) {
+                if (t->src[k] != NULL &&
+                    strlen(t->src[k]->name) == strlen(toknod) &&
+                    !strncmp(t->src[k]->name, toknod, strlen(toknod))) {
+                    return true;
+                }
+            }
+        }
+        for (int i = 0; i < 1000; i++) {
+            if (detsavelayer[i] == NULL) break;
+            if (strlen(detsavelayer[i]) == strlen(t->name) &&
+                !strncmp(t->name, detsavelayer[i], strlen(detsavelayer[i]))) {
+                return true;
+            }
+        }
+        return false;
+    }
     auto * cb_data = (callback_data *) user_data;
     const struct ggml_tensor * src0 = t->src[0];
     const struct ggml_tensor * src1 = t->src[1];
@@ -572,7 +601,11 @@ int llama_server(common_params & params, int argc, char ** argv) {
         LOG_WRN("detson init\n");
         for (int i=0;i<1000;i++) detsavelayer[i]=NULL;
         LOG_WRN("detsavelayer initialized\n");
-        callback_data cb_data;
+        // static: params.cb_eval_user_data keeps this pointer for the whole
+        // server lifetime, but this block ends long before load_model(); a
+        // stack local here dangles (crashed on H100: garbage vector in the
+        // eval callback -> cuMemcpyDtoHAsync to an invalid host pointer)
+        static callback_data cb_data;
 		const char *detsaveemb_env = getenv("SAVE_EMB");
 		if (detsaveemb_env!=NULL) detsaveemb=strdup(detsaveemb_env); // SAVE_EMB only enables saving; the unembedding node is found by its dims
 		const char *toknod_env = getenv("TOKNOD");
