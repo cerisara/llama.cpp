@@ -43,6 +43,15 @@ constexpr int HTTP_POLLING_SECONDS = 1;
 static const bool detson_logits_all = getenv("LOGITS_ALL") != nullptr;
 
 static common_speculative_output_limits server_output_limits(const common_params & params) {
+    if (detson_logits_all) {
+        // detson/LOGITS_ALL asks for logits at every prompt token so that the
+        // shared-memory hook can also stream result_norm for every position. The
+        // default limit (n_parallel * (1 + n_draft)) is far too small for that:
+        // llama_context::output_reserve would assert. Allow one full ubatch.
+        const int32_t n_out = std::max(1, params.n_batch);
+        return { n_out, n_out };
+    }
+
     if (params.embedding ||
             (params.pooling_type != LLAMA_POOLING_TYPE_UNSPECIFIED && params.pooling_type != LLAMA_POOLING_TYPE_NONE)) {
         return { params.n_batch, 1 };

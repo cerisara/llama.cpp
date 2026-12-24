@@ -111,8 +111,37 @@ static void detson_send_tensor(const char * name, uint8_t * data, ggml_type type
     int r = sem_wait(sem_py2c);
 }
 
+static bool detson_is_requested_tensor(const struct ggml_tensor * t) {
+    if (t == NULL || t->name == NULL) return false;
+    for (int i = 0; i < 1000; i++) {
+        if (detsavelayer[i] == NULL) break;
+        if (strlen(detsavelayer[i]) == strlen(t->name) &&
+            !strncmp(t->name, detsavelayer[i], strlen(detsavelayer[i]))) {
+            return true;
+        }
+    }
+    if (toknod != NULL) {
+        for (int k = 0; k < 2; k++) {
+            const struct ggml_tensor * src = t->src[k];
+            if (src != NULL && src->name != NULL &&
+                strlen(src->name) == strlen(toknod) &&
+                !strncmp(src->name, toknod, strlen(toknod))) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+static bool detson_is_unembed_node(const struct ggml_tensor * t) {
+    return detsaveemb != NULL &&
+           t->op == GGML_OP_MUL_MAT &&
+           t->src[0] != NULL && t->src[1] != NULL &&
+           (t->src[0]->ne[0] > 100000 || t->src[0]->ne[1] > 100000);
+}
+
 static bool detsoncb_share_activs(struct ggml_tensor * t, bool ask, void * user_data) {
-    if (ask) return true; // Always retrieve data
+    if (ask) return detson_is_requested_tensor(t); // only retrieve requested tensors
     auto * cb_data = (callback_data *) user_data;
     const struct ggml_tensor * src0 = t->src[0];
     const struct ggml_tensor * src1 = t->src[1];
@@ -327,7 +356,10 @@ static bool detsoncb_share_activs(struct ggml_tensor * t, bool ask, void * user_
 void llama_server_terminate();
 
 static bool detsoncb_save_embeds(struct ggml_tensor * t, bool ask, void * user_data) {
-    if (ask) return true; // Always retrieve data
+    if (ask) {
+        return detson_is_requested_tensor(t) ||
+               (detembsaved == 0 && detson_is_unembed_node(t));
+    }
 	if (detembsaved==1) return detsoncb_share_activs(t, ask, user_data);
     const struct ggml_tensor * src0 = t->src[0];
     const struct ggml_tensor * src1 = t->src[1];

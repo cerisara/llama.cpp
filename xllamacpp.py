@@ -60,8 +60,8 @@ def build_opts(modnom):
         else:
             OPTS += ["--n-gpu-layers", "0"]
     else:
-        # dense
-        OPTS = ["-ngl", "0" if save_emb else "99", "--temp", "0"]
+        # dense (NGL env override forces CPU-only inference on machines with a GPU)
+        OPTS = ["-ngl", os.environ.get("NGL", "0" if save_emb else "99"), "--temp", "0"]
     return OPTS
 
 class DummyHandler:
@@ -494,7 +494,25 @@ class LadderHandler:
     # need the saved state dict in mlp.pt, not the nn.Module class.
     def __init__(self, mlpfile):
         import torch
-        state = torch.load(mlpfile, map_location="cpu")
+        state = torch.load(mlpfile, map_location="cpu", weights_only=False)
+        self.arch = state.get("arch", "gated") if isinstance(state, dict) else "gated"
+        # optional trace of every (X, bias) pair the handler computes, for the
+        # offline-vs-served unit check (xp8_serve_check.py): one record =
+        # (2*ne0 + ne0) float32 values appended in order.
+        self.dump = os.environ.get("LADDER_DUMP") or None
+        self.n = 0
+        if self.arch == "mlp2":
+            # ladder v2 (bot_train.py / xp8_train.py): bias = ((X-mu)@P/sc)@W2+b2.
+            # EVERY constant (mu, P, sc, W2, b2, nl) comes from the checkpoint.
+            self.mu = np.ascontiguousarray(np.asarray(state["mu"], dtype=np.float32))
+            self.P = np.ascontiguousarray(np.asarray(state["P"], dtype=np.float32))
+            self.sc = np.ascontiguousarray(np.asarray(state["sc"], dtype=np.float32))
+            self.W2 = np.ascontiguousarray(np.asarray(state["W2"], dtype=np.float32))
+            self.b2 = np.ascontiguousarray(np.asarray(state["b2"], dtype=np.float32))
+            self.nl = str(state.get("nl", "none"))
+            print("ladder v2 (mlp2): r_in=%d nl=%s W2=%s nlayers=%d"
+                  % (self.P.shape[1], self.nl, self.W2.shape, nlayers))
+            return
         self.thr = float(state.pop("thr"))
         # debug
         self.thr = -1.
@@ -521,12 +539,25 @@ class LadderHandler:
         if node_name!=layers[-1]: return None
  
         # concatenate the two single last-token vectors (2*ne0)
-        X = np.concatenate([self.prev, last])      # (2*ne0,)
-        xn = X / np.linalg.norm(X)                 # (2*ne0,)
-        sim = xn @ self.keys_w.T                   # (dhid,)
-        gate = np.maximum(sim - self.thr, 0.0)     # (dhid,)
-        bias = gate @ self.vals_w.T                # (hdim,)
-        if self.vals_b is not None: bias = bias + self.vals_b
+        X = np.ascontiguousarray(np.concatenate([self.prev, last]), dtype=np.float32)
+        if getattr(self, "arch", "gated") == "mlp2":
+            c = (X - self.mu) @ self.P / self.sc            # whitened PCA coords
+            if self.nl == "none":
+                h = c
+            elif self.nl == "relu":
+                h = np.maximum(c, 0.0)
+            else:
+                h = np.concatenate([np.maximum(c, 0.0), np.maximum(-c, 0.0)])
+            bias = np.ascontiguousarray(h @ self.W2 + self.b2)   # (hdim,)
+            if self.dump:
+                with open(self.dump, "ab") as fd:
+                    np.concatenate([X, bias]).astype(np.float32).tofile(fd)
+        else:
+            xn = X / np.linalg.norm(X)                 # (2*ne0,)
+            sim = xn @ self.keys_w.T                   # (dhid,)
+            gate = np.maximum(sim - self.thr, 0.0)     # (dhid,)
+            bias = gate @ self.vals_w.T                # (hdim,)
+            if self.vals_b is not None: bias = bias + self.vals_b
         out = last + bias                          # (ne0,)
         self.prev = None
         self.n += 1
