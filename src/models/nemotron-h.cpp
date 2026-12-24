@@ -231,6 +231,16 @@ llama_model_nemotron_h::graph::graph(const llama_model & model, const llm_graph_
         cur = ggml_add(ctx0, ggml_mul_mat(ctx0, model.ladder_w, X), cur);
     }
 
+    if (model.capture && ladder_prev) {
+        // inline capture (CAPTURE_ACTIVS): result_norm BEFORE the ladder add +
+        // the full l_out-K rows. ggml_set_output() keeps their buffers alive so
+        // llama_context can read them after the compute (no eval callback).
+        ggml_set_output(ladder_prev);
+        ggml_set_output(cur);
+        res->t_capture_lout = ladder_prev;
+        res->t_capture_norm = cur;
+    }
+
     // seed for the MTP/NextN draft head
     cb(cur, "h_nextn", -1);
     res->t_h_nextn = cur;
@@ -324,7 +334,8 @@ ggml_tensor * llama_model_nemotron_h::graph::build_ffn_layer(ggml_tensor * cur, 
     cb(cur, "l_out", il);
 
     // ladder (cppladder graph mode): remember the l_out-K row of this block
-    if (model.ladder_w && il == model.ladder_layer) {
+    // (also needed by the inline capture, CAPTURE_ACTIVS)
+    if ((model.ladder_w || model.capture) && il == model.ladder_layer) {
         ladder_prev = cur;
     }
 

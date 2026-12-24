@@ -14,11 +14,306 @@
 #include "llama.h"
 
 #include <cinttypes>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <vector>
+
+#include <zlib.h>
+
+// ===== inline activation capture (CAPTURE_ACTIVS) ============================
+// When $CAPTURE_ACTIVS is set, every llama_decode() ubatch appends a triple of
+// gzip-compressed chunks to that file, in the exact on-disk format written by
+// xllamacpp.py:ActivsSaver (read back by b0.py:ChunkReader, ladder/train.py and
+// ladder/read_activs.py):
+//
+//   "inp_tokens"   shape (1, n_tokens)        f32 token ids fed to the model
+//   "l_out-<K>"    shape (n_tokens, n_embd)   block-K output rows
+//   "result_norm"  shape (n_tokens, n_embd)   final norm rows, BEFORE the ladder
+//
+// The two row tensors are marked GGML_TENSOR_FLAG_OUTPUT by the arch graph
+// (src/models/nemotron-h.cpp, src/models/qwen35.cpp), so their buffers are kept
+// alive and can be copied to the host right after the graph compute. There is
+// NO eval callback, no shared memory and no python: the plain fast path
+// (whole-graph launches, CUDA graphs) is preserved. The rows are copied with
+// ggml_backend_tensor_get_async() into a *pinned* host buffer (so the call does
+// not wait for the GPU) and the file is written later, from
+// llama_context::synchronize() -- which the server already calls after every
+// decode (before sampling) and after a prefill. That keeps the CPU-side graph
+// building overlapped with the GPU compute, so the capture costs ~0.1 ms/token
+// instead of ~0.4 ms/token (a synchronous read per ubatch breaks the overlap).
+// The gzip stream uses Z_NO_COMPRESSION: rows are incompressible.
+//
+// Chunk framing (little-endian, identical to ActivsSaver):
+//   int32 ndim, int32 shape[ndim], int32 len(name), name bytes,
+//   int64 len(gzip), gzip(f32 data)
+
+namespace {
+
+// one ubatch waiting to be written: tokens + a pinned host buffer holding
+// [l_out-K rows | result_norm rows], both n x n_embd f32
+struct capture_pending {
+    std::string lname;
+    int32_t     n       = 0;
+    int32_t     n_embd  = 0;
+    std::vector<float> tok;
+    ggml_backend_buffer_t buf = nullptr;   // pinned host buffer (2*n*n_embd f32)
+    size_t      bytes   = 0;
+};
+
+struct capture_state {
+    bool        init_done = false;
+    bool        enabled   = false;
+    std::string path;
+    FILE *      f         = nullptr;
+
+    std::deque<capture_pending> pending;
+    // reusable pinned host buffers: (capacity, buffer)
+    std::vector<std::pair<size_t, ggml_backend_buffer_t>> pool;
+
+    void init() {
+        if (init_done) {
+            return;
+        }
+        init_done = true;
+        const char * p = getenv("CAPTURE_ACTIVS");
+        if (p == nullptr || *p == '\0') {
+            return;
+        }
+        path    = p;
+        enabled = true;
+    }
+
+    bool open() {
+        if (!enabled) {
+            return false;
+        }
+        if (f == nullptr) {
+            f = fopen(path.c_str(), "ab");
+            if (f == nullptr) {
+                fprintf(stderr, "capture: cannot open %s for append - capture disabled\n", path.c_str());
+                enabled = false;
+                return false;
+            }
+        }
+        return true;
+    }
+};
+
+capture_state g_capture;
+
+std::vector<uint8_t> gzip_compress(const void * data, size_t nbytes) {
+    std::vector<uint8_t> out;
+    z_stream zs{};
+    // Z_NO_COMPRESSION on purpose: activation rows are float noise and gzip
+    // buys only ~1.07x while level 1 runs at 16 MB/s (measured on real rows),
+    // i.e. ~400 ms per 200-token prefill instead of ~10 ms at level 0
+    // (650 MB/s). The framing is still a valid gzip stream, so every reader
+    // (b0.py:ChunkReader, ladder/train.py) is unchanged.
+    if (deflateInit2(&zs, Z_NO_COMPRESSION, Z_DEFLATED, 15 + 16, 8, Z_DEFAULT_STRATEGY) != Z_OK) {
+        return out;
+    }
+    out.resize(deflateBound(&zs, nbytes) + 64);
+    zs.next_in   = (Bytef *) data;
+    zs.avail_in  = (uInt) nbytes;
+    zs.next_out  = out.data();
+    zs.avail_out = (uInt) out.size();
+    const int rc = deflate(&zs, Z_FINISH);
+    if (rc != Z_STREAM_END) {
+        deflateEnd(&zs);
+        return {};
+    }
+    out.resize(zs.total_out);
+    deflateEnd(&zs);
+    return out;
+}
+
+void write_chunk(FILE * f, const char * name, const int32_t * shape, int ndim, const float * data, size_t n) {
+    const std::vector<uint8_t> comp = gzip_compress(data, n * sizeof(float));
+    if (comp.empty() && n > 0) {
+        fprintf(stderr, "capture: gzip failed for %s\n", name);
+        return;
+    }
+    const int32_t nl = (int32_t) strlen(name);
+    const int64_t nb = (int64_t) comp.size();
+    fwrite(&ndim, sizeof(int32_t), 1, f);
+    fwrite(shape, sizeof(int32_t), (size_t) ndim, f);
+    fwrite(&nl, sizeof(int32_t), 1, f);
+    fwrite(name, 1, (size_t) nl, f);
+    fwrite(&nb, sizeof(int64_t), 1, f);
+    fwrite(comp.data(), 1, comp.size(), f);
+}
+
+} // namespace
+
+// write every pending ubatch (the graph must already be synchronized: the
+// async copies were enqueued on the backend stream right after each compute)
+static void capture_flush() {
+    if (!g_capture.enabled || g_capture.pending.empty()) {
+        return;
+    }
+    if (!g_capture.open()) {
+        return;
+    }
+    for (auto & p : g_capture.pending) {
+        if (p.buf == nullptr) {
+            continue;
+        }
+        const float * base = (const float *) ggml_backend_buffer_get_base(p.buf);
+        const size_t  nrow = (size_t) p.n * p.n_embd;
+
+        const int32_t sh_tok[2] = { 1, p.n };
+        write_chunk(g_capture.f, "inp_tokens", sh_tok, 2, p.tok.data(), p.tok.size());
+
+        const int32_t sh[2] = { p.n, p.n_embd };
+        write_chunk(g_capture.f, p.lname.c_str(), sh, 2, base, nrow);
+        write_chunk(g_capture.f, "result_norm", sh, 2, base + nrow, nrow);
+
+        g_capture.pool.emplace_back(p.bytes, p.buf);
+        p.buf = nullptr;
+    }
+    g_capture.pending.clear();
+    fflush(g_capture.f);
+}
+
+// drop pending data without writing (shutdown)
+static void capture_free() {
+    for (auto & p : g_capture.pending) {
+        if (p.buf != nullptr) {
+            ggml_backend_buffer_free(p.buf);
+        }
+    }
+    g_capture.pending.clear();
+    for (auto & kv : g_capture.pool) {
+        ggml_backend_buffer_free(kv.second);
+    }
+    g_capture.pool.clear();
+    if (g_capture.f != nullptr) {
+        fclose(g_capture.f);
+        g_capture.f = nullptr;
+    }
+}
+
+static void capture_ubatch(ggml_backend_sched_t sched, const llama_model & model,
+                           const llm_graph_result * res, const llama_ubatch & ubatch) {
+    if (!model.capture || res == nullptr) {
+        return;
+    }
+    g_capture.init();
+    if (!g_capture.enabled) {
+        return;
+    }
+
+    ggml_tensor * tl = res->get_capture_lout();
+    ggml_tensor * tn = res->get_capture_norm();
+    if (tl == nullptr || tn == nullptr) {
+        static bool warned = false;
+        if (!warned) {
+            warned = true;
+            fprintf(stderr, "capture: no capture hook in this arch graph "
+                            "(only nemotron_h and qwen35 are wired)\n");
+        }
+        return;
+    }
+
+    const int64_t n = (int64_t) ubatch.n_tokens;
+    if (n <= 0) {
+        return;
+    }
+    // with masked outputs (inp_out_ids) these tensors hold only n_outputs rows
+    if (tl->ne[1] != n || tn->ne[1] != n) {
+        return;
+    }
+    if (!g_capture.open()) {
+        return;
+    }
+
+    const int64_t n_embd = tl->ne[0];
+
+    ggml_backend_t bl = ggml_backend_sched_get_tensor_backend(sched, tl);
+    ggml_backend_t bn = ggml_backend_sched_get_tensor_backend(sched, tn);
+    if (bl == nullptr || bn == nullptr) {
+        fprintf(stderr, "capture: tensor has no backend - skipping ubatch\n");
+        return;
+    }
+
+    const bool prof = getenv("CAPTURE_PROF") != nullptr;
+    using clk = std::chrono::steady_clock;
+    auto ms_since = [](clk::time_point & t) {
+        const auto d = std::chrono::duration_cast<std::chrono::microseconds>(clk::now() - t).count();
+        t = clk::now();
+        return (double) d / 1000.0;
+    };
+    auto tp = clk::now();
+
+    // 1) token ids fed to the model (as f32, shape (1, n)) - same as TOKNOD=inp_tokens
+    std::vector<float> tok((size_t) n);
+    for (int64_t i = 0; i < n; ++i) {
+        tok[(size_t) i] = (float) ubatch.token[i];
+    }
+    const double t_tok = ms_since(tp);
+
+    // 2) l_out-K rows, 3) result_norm rows (pre-ladder): enqueue an async copy
+    // into a pinned host buffer. Because the copy is enqueued on the same stream
+    // right after the compute, the data cannot be overwritten by the next
+    // ubatch, and we do NOT wait for the GPU here.
+    const size_t row_bytes = (size_t) n * n_embd * sizeof(float);
+    const size_t need      = 2 * row_bytes;
+
+    ggml_backend_buffer_t buf = nullptr;
+    for (size_t i = 0; i < g_capture.pool.size(); ++i) {
+        if (g_capture.pool[i].first >= need) {
+            buf = g_capture.pool[i].second;
+            g_capture.pool.erase(g_capture.pool.begin() + (std::ptrdiff_t) i);
+            break;
+        }
+    }
+    if (buf == nullptr) {
+        ggml_backend_dev_t dev = ggml_backend_get_device(bl);
+        ggml_backend_buffer_type_t buft = ggml_backend_dev_host_buffer_type(dev);
+        if (buft == nullptr) {
+            buft = ggml_backend_dev_buffer_type(dev);
+        }
+        buf = ggml_backend_buft_alloc_buffer(buft, need);
+        if (buf == nullptr) {
+            fprintf(stderr, "capture: cannot allocate %.1f MB host buffer - skipping ubatch\n",
+                    (double) need / 1e6);
+            return;
+        }
+    }
+    char * base = (char *) ggml_backend_buffer_get_base(buf);
+    ggml_backend_tensor_get_async(bl, tl, base,               0, row_bytes);
+    ggml_backend_tensor_get_async(bn, tn, base + row_bytes,   0, row_bytes);
+    const double t_get = ms_since(tp);
+
+    capture_pending p;
+    p.lname  = "l_out-" + std::to_string(model.ladder_layer);
+    p.n      = (int32_t) n;
+    p.n_embd = (int32_t) n_embd;
+    p.tok    = std::move(tok);
+    p.buf    = buf;
+    p.bytes  = need;
+    g_capture.pending.push_back(std::move(p));
+
+    // bound the memory used by queued ubatches (a long prefill can enqueue many)
+    if (g_capture.pending.size() > 32) {
+        ggml_backend_sched_synchronize(sched);
+        capture_flush();
+    }
+
+    if (prof) {
+        fprintf(stderr, "capture: n=%4d  tok %6.2f  async-copy %6.2f ms  "
+                        "(%.1f MB, %d queued)\n",
+                (int) n, t_tok, t_get,
+                (double) need / 1e6, (int) g_capture.pending.size());
+    }
+}
 
 //
 // llama_context
@@ -481,6 +776,7 @@ llama_context::llama_context(
 llama_context::~llama_context() {
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
+    capture_free();
 
     if (!model.hparams.no_alloc) {
         for (size_t i = 0; i < backend_ptrs.size(); ++i) {
@@ -716,6 +1012,9 @@ void llama_context::synchronize() {
     }
 
     ggml_backend_sched_synchronize(sched.get());
+
+    // inline capture: the async copies enqueued after each ubatch are complete
+    capture_flush();
 
     // FIXME: if multiple single tokens are evaluated without a synchronization,
     // the stats will be added to the prompt evaluation stats
@@ -1858,6 +2157,10 @@ int llama_context::decode(const llama_batch & batch_inp) {
         //if (n_past%100 == 0) {
         //    ggml_graph_dump_dot(gf, NULL, "llama.dot");
         //}
+
+        // inline capture (CAPTURE_ACTIVS): append tokens + l_out-K + result_norm
+        // for this ubatch. No callback, so the fast path is untouched.
+        capture_ubatch(sched.get(), model, res, ubatch);
 
         auto * t_logits  = res->get_logits();
         auto * t_embd    = cparams.embeddings       ? res->get_embd()     : nullptr;

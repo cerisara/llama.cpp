@@ -642,6 +642,12 @@ struct llama_model {
     ggml_backend_buffer_t ladder_buf     = nullptr;   // owner of ladder_w data
     int ladder_layer                     = -1;        // l_out-K feeding the ladder
 
+    // inline activation capture (CAPTURE_ACTIVS): when set, the arch graph keeps
+    // l_out-K + result_norm alive and llama_context appends them (with the token
+    // ids) to the file, in the same gzip-chunk format as xllamacpp.py.
+    // No eval callback, no shared memory, no python on the generation path.
+    bool capture                         = false;
+
     // NextN/MTP model-level projections
     struct ggml_tensor * nextn_proj_pre  = nullptr;
     struct ggml_tensor * nextn_proj_post = nullptr;

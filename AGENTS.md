@@ -504,8 +504,8 @@ Mode A+ code lives in the **other** worktree
   `xllamacpp.py` cleans the semaphores, the shm segment is `ftruncate`d on
   reuse. If a server seems deadlocked at startup, check for a leftover client.
 
-# TODO: transformer-ladder within GGML graph
-
+# Enhancement: transformer-ladder
+ 
 Enhance the ladder: it must not be any more a simple MLP, but rather a 2-layers
 transformer decoder, which takes as inputs the seq of backbone token embeddings (the
 ladder does not have its own embeddings matrix) and cross-attends the seq of
@@ -514,7 +514,301 @@ activations from the backbone; so, assuming layers2save=(toknods, Lmid, Llast):
 - the second layer of the ladder cross-attends Llast
 Of course, there is also a self-attention in each ladder layer.
 Then, the output of the ladder is added as a bias at the output of the backbone, as before.
+ 
+## Option 1: within GGML graph
 
 This ladder shall be implemented both in C++ inside the GGML graph (for test time)
 and in python to be trained on the activations captured from capture_inline.
+
+The ladder will be implemented inside various LLM GGML graphs, so the design of
+the ladder-GGML-graph should be as independent from the backbone graph as
+possible so that it's relatively easy to port it into a new model.
+
+## Option 2: black-box
+
+The ladder is implemented in python using only an openAI-API access to the backbone LLM.
+At test time:
+- python asks the LLM to generate 1 token y, and captures the backbone activations at the same time
+- Then, python recomputes the new token y' after injection the ladder bias
+- If y=y', then we just continue to the next token
+- If y!=y', then we replace the last token y from the prompt with y' and asks the backbone LLM the next token from this new prompt
+
+The last step may naively require to recompute a full new prefix forward pass,
+but may be the prefix KV-cache may be saved from the previous forward in llama.cpp?
+
+# Implementation plan: Option 2 with capture_inline (black-box transformer ladder)
+
+This plan implements the Option 2 prompt-rewrite decoder using the
+`capture_inline` fork (mode A+) for activation capture, saving captures to disk
+as the initial transport. The backend LLM is never modified: activations are
+captured by `llama-server`, the 2-layer transformer ladder runs in Python, and
+the corrected token is fed back only by extending/rewriting the prompt.
+
+## 0. Key protocol insight
+
+With llama.cpp prompt caching (`cache_prompt: true`, `--parallel 1`, one slot),
+a rejected token costs **no extra backbone forward pass**. In a one-token-at-a-
+time loop:
+
+1. Send `prompt = ctx` (`ctx` is the already-accepted token-id list) with
+   `n_predict = 1` and `return_tokens = true`.
+2. The server reuses the cached KV for `ctx[:-1]`, decodes only the new last
+   token of `ctx`, samples `y`, and `capture_inline` appends the activation row
+   for that last token to the capture file.
+3. Python computes the ladder bias `b` for that last position from the captured
+   activation row and the ladder sequence state, then computes
+   `logits_biased = (result_norm + b) @ output.weight.T` and `y' = argmax(...)`.
+4. The accepted token is **always `y'`**. If `y' == y` we are in agreement with
+   the plain backbone; if `y' != y` the sampled `y` was never decoded into the
+   KV cache, so appending `y'` instead of `y` and sending
+   `prompt = ctx + [y']` on the next request only decodes `y'` (prefix reuse),
+   not the full prefix. The `y != y'` check is therefore telemetry (mismatch
+   rate) / an optional sanity check, not an extra forward pass.
+5. Stop when `y'` is an EOS token or `max_new_tokens` is reached. The last
+   token never needs to be decoded.
+
+Equivalently, the sequence generated this way matches greedy decoding under
+the biased logits `(result_norm + b) @ output.weight.T`; Option 1 and Option 2
+should agree token-for-token apart from numerical/precision near-ties. An
+optional later optimisation is to request `n_predict: 0` (evaluate prompt into
+cache only), skip asking the server to sample `y`, and compute `y'` entirely
+in Python; only do this after the verify/compare loop works, after checking
+that `capture_inline` still flushes chunks on `n_predict: 0`.
+
+## 1. Components and proposed files
+
+Implementation lives in `~/git/researchplm/ladder/` (canonical ladder code),
+reusing/importing `capture_inline.py` from `/home/xtof/git/llama.cpp_inline`
+(worktree `capture_inline`). Proposed layout:
+
+| file                          | responsibility                                                 |
+| ----------------------------- | -------------------------------------------------------------- |
+| `blackbox/static_weights.py`  | one-time GGUF extraction: `token_embd.weight`, `output.weight` |
+| `blackbox/ladder_model.py`    | 2-layer transformer ladder, train + incremental inference      |
+| `blackbox/capture_log.py`     | incremental reader for the capture_inline disk log             |
+| `blackbox/server.py`          | launch/health-check/stop inline server, `/completion` client   |
+| `blackbox/generate.py`        | prompt-rewrite decoding loop, telemetry, CLI                   |
+| `blackbox/train.py`           | train ladder on captured rollouts (reuse existing dataset)     |
+| `blackbox/gate.py`            | numeric/alignment/prefix-cache correctness checks              |
+| `blackbox/bench.py`           | wall-time/memory breakdown vs plain server                    |
+
+### 1.1 One-time static weights
+
+Load once per model, never per forward:
+
+* `token_embd.weight` (input embeddings) -> ladder input lookup `E[t]`.
+* `output.weight` (unembedding) -> final logits projection. If tied, fall back
+  to `token_embd.weight`.
+* `result_norm` from capture is already post-final-norm, so no extra norm
+  weights are required for the head.
+* Save a single static artifact (`.pt`/`npz`/safetensors with metadata: shapes,
+  quant type, tied flag, model hash/GGUF path) so the server does not need to
+  be queried and `output.weight` is not dumped during decoding.
+* Extract via `gguf-py`/dequantization matching llama.cpp; keep fp32 for
+  extraction, optionally store fp16/fp32/quants for runtime. Disable TF32 in
+  torch and use f32 accumulation to minimise argmax disagreement with
+  llama.cpp. Log top-2 logit margins on near-ties.
+
+### 1.2 Ladder model (shared train/inference)
+
+Two transformer decoder layers over the sequence of backbone token embeddings
+(no ladder embedding matrix of its own):
+
+* Input: `x_i = token_embd[token_i]` with shape `(n_seq, n_embd)`.
+* Layer 1: pre-norm causal self-attention, then pre-norm causal cross-attention
+  whose keys/values come from a projection of `l_out-19` rows (Lmid), then
+  pre-norm MLP; residuals throughout.
+* Layer 2: same, but cross-attention keys/values come from a projection of
+  `result_norm` rows (Llast).
+* Cross-attention is causal over backbone positions (`j <= i`) so train-time
+  full-sequence and decode-time incremental computation agree. Self-attention
+  is causal. Positional encoding (RoPE or configurable) is part of the ladder
+  config and independent of the backbone graph. Use RMSNorm + SwiGLU/GELU MLP;
+  keep `d_model`, `n_heads`, `d_ff`, `layer_index` configurable.
+* Output head is a linear projection to `n_embd`, **zero-initialised**, giving
+  bias `b_i`; the biased hidden state is `result_norm_i + b_i`. Zero init
+  makes the untrained ladder reproduce the plain backbone exactly (useful gate).
+* Inference state: per-layer self-attention K/V cache and cross-attention K/V
+  caches (projected from activation rows) maintained as rows arrive; support a
+  batched prefill (prompt rows) and one-row incremental decode. Unit-test
+  incremental-vs-full equality on random inputs/caches before using it.
+* Node names/config: capture `l_out-19` (or configured `LADDER_LAYER`) and
+  `result_norm`; capture names must match `layers2save` names used by
+  `capture_inline` (`Lmid = l_out-19`, `Llast = result_norm`).
+
+### 1.3 Server manager (`server.py`)
+
+Launch the inline server from a dedicated run directory:
+
+* Binary: `/home/xtof/git/llama.cpp_inline/build_inline/bin/llama-server`.
+* Flags: `-m MODEL.gguf -ngl 99 -c <ctx> --port <port> --no-webui
+  --no-warmup --parallel 1`; keep the default f16 KV type (do not mix with
+  mode-B q8_0 captures).
+* Env: `DETSON_OFF=1`, `CAPTURE_ACTIVS=<abs run dir>/activs.bin`; no
+  `LADDER_BIN`/`LADDER_CPP` in this mode.
+* CWD: dedicated empty dir with an empty/absent `layers2save` (never stale
+  non-empty). Ensure unique port; wait on `/health`; kill/cleanup on exit.
+* Truncate `CAPTURE_ACTIVS` per rollout/session; keep appending within a
+  rollout so Python can read only new bytes via a saved byte offset.
+* All requests go through llama-server `/completion` (not chat completions)
+  using `prompt` as a raw JSON **array of token IDs** (supported by
+  `tokenize_mixed`/`tokenize_input_prompts`), `n_predict: 1`,
+  `return_tokens: true`, `cache_prompt: true`, greedy sampling only
+  (`temperature: 0`, top-k 1 / greedy, no penalties/dry/mirostat), `stream:
+  false`. Tokenize the rendered chat template once via `/tokenize` (or Python
+  tokenizer) and keep the exact token IDs; do not re-tokenise concatenated
+  strings, which could shift token boundaries and break prefix reuse.
+* Verify prefix-cache reuse from response timings: after initial prefill, each
+  request should report `prompt_n == 1` / `cache_n == len(ctx) - 1` for the new
+  token. On a cache miss/re-prefill, detect it, read/reconcile all captured
+  rows (or rebuild ladder state for the affected prefix), and log a warning;
+  never silently desynchronise ladder positions from KV positions.
+
+### 1.4 Incremental capture reader (`capture_log.py`)
+
+Reuse the capture_inline disk framing (gzip stored-deflate chunks):
+`inp_tokens (1,n)`, `l_out-19 (n,n_embd)`, `result_norm (n,n_embd)` per
+ubatch. Important details:
+
+* `mark()` returns the current file byte offset; `read_since(off)` parses only
+  complete chunks appended after `off` and returns `(token_ids, lmid_rows,
+  llast_rows, new_off)`, polling/waiting briefly if the file write is still in
+  flight.
+* Read `inp_tokens` to identify dummy/warmup ubatches and verify alignment
+  against the expected prompt suffix; do not rely on assuming the first triple
+  is the prompt (llama-server may decode dummy tokens and split ubatches).
+* Initial prefill can produce the whole prompt as several ubatches; collect
+  rows in order, verify concatenated token IDs equal the prompt, and feed the
+  full sequence to the ladder prefill. Subsequent incremental requests should
+  append exactly one row matching the newly decoded token; tolerate and log
+  any extra chunks rather than silently misaligning positions.
+* Disk growth: one rollout with prompt N and output M writes approximately
+  `2 * (N + M) * n_embd * 4` bytes (e.g. ~268 MB at 8k tokens, 4096 embd).
+  Truncate between rollouts; optionally swap to a `/dev/shm` raw ring buffer
+  later (not required now).
+
+### 1.5 Generate loop (`generate.py`)
+
+Pseudocode:
+
+```text
+tokens = tokenize(chat_template(prompt))          # or caller-provided ids
+reset_server_capture(tokens)                       # truncate file, reset KV/ladder
+# Initial request prefills prompt and samples y1; capture has prompt rows
+rows = request_and_capture(ctx=tokens)             # checks prompt/cache stats
+ladder.reset_from_prefill(tokens, rows)
+for step in range(max_new_tokens):
+    # rows[-1] is the activation row of the last token in ctx (predicts next)
+    y = response_token                               # sampled by server (telemetry)
+    b = ladder.bias_last()                           # incremental forward
+    y_prime = argmax((last_result_norm + b) @ output_weight.T)
+    record_mismatch(y != y_prime, margins, timings)
+    out_token = y_prime
+    ctx.append(out_token)
+    if out_token == eos_token: break
+    if len(ctx) >= max_ctx: handle_overflow()
+    resp, new_rows = request_and_capture(ctx)
+    ladder.append_token(out_token, new_rows)         # embed + cross-attn append
+    assert new_rows matches [out_token] and prefix-cache stats
+```
+
+* `request_and_capture` sends `prompt=ctx` with one-token prediction and reads
+  the new capture bytes; the request that produces `y` for the *next* position
+  also decodes the token appended in the previous step. Track the loop indices
+  carefully so the activation row corresponds to the position that predicts
+  the sampled token.
+* Handle EOS correctly: stop only when the **chosen** token `y'` equals the
+  model EOS id (e.g. `<|im_end|>` = 261 for Luciole where applicable); never
+  put `<|im_end|>` in a stop-string list (see AGENTS §2/A+ rules); add a
+  runaway guard and a max-token cap. Detokenize accepted token IDs at the end
+  (or via server `/detokenize`) rather than comparing text fragments.
+* Context limit: when the server starts shifting/truncating KV, stop cleanly or
+  apply the same window (`n_keep`/prefix truncation) to the ladder state;
+  simplest first version aborts/logs when `len(ctx)` approaches `n_ctx`.
+* Telemetry per step: token id, accepted token id, mismatch flag, top-2 logit
+  margin, server timings (`prompt_n`, `cache_n`, prefill/decode ms), capture
+  read bytes/ms, ladder forward ms, head matmul ms, total wall ms, mismatch
+  count/rate. Write JSONL trace optionally.
+
+## 2. Training pipeline
+
+* Continue to capture training rollouts with `capture_inline` (mode A+) on
+  disk; reuse the existing framing/readers (`capture_inline.read_triples` /
+  `ChunkReader` / `ladder/train.py` dataset code) so train and inference share
+  the exact `tokens`, `l_out-19`, `result_norm`, targets representation.
+* Replace the old MLP ladder module in `train.py` with the new
+  `ladder_model.py` transformer decoder; teacher-force full sequences with
+  causal masks; add bias `b_i` to `result_norm_i` for all positions and
+  compute the loss consistent with the existing ladder objective (keep the
+  same target/logit loss as the current ladder training scripts; add a CE /
+  margin loss over `(result_norm + b) @ output.weight.T` if that is the
+  existing objective).
+* Train with the static `token_embd.weight` lookup (frozen) and frozen backbone
+  captures; save checkpoints containing model config (`n_layers=2`, heads,
+  `d_model`, `d_ff`, node names, positional config), optimizer state optional,
+  and the exact tokenizer/model metadata needed at inference.
+* Evaluate on held-out captured rollouts: target accuracy/logloss, average
+  top-1/top-2 margin, and **mismatch rate** `r = P(argmax_biased != argmax_plain)`
+  per position. Track mismatch rate by position (prompt vs generated) because
+  it is the key diagnostic for Option 2 and for any future speculative
+  multi-token batching. Verify zero-init checkpoint gives mismatch rate 0 and
+  bit-identical argmax to plain server on gate prompts.
+
+## 3. Correctness gates and tests
+
+| gate                        | check                                                                                                                                                   |
+| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| incremental == full ladder  | one-row incremental forward matches batched full-sequence forward within fp32 tolerance                                                                  |
+| zero-bias head gate         | with ladder bias forced to 0, Python argmax(no bias) == server sampled greedy token on N prompts; compare top-1/logit margins with tolerance like capture_inline_gate (max diff ~1e-3 GPU, ~5e-3 CPU) |
+| capture alignment           | captured token IDs rows match prompt/decoded tokens exactly; shapes are `(n, n_embd)`; f16/i32 conversion handled by existing capture format              |
+| prefix-cache reuse          | after prefill, every step has `prompt_n == 1`, `cache_n == len(ctx)-1`; capture has exactly one new row for the appended token; on mismatch, next request decodes `y'` only |
+| forced-mismatch repair      | synthetic ladder bias forcing `y' != y` for several steps produces the same token stream as a Python biased-logits reference; server never sees discarded `y` in KV/prompt |
+| end-to-end smoke            | server launch/health/cleanup, EOS stop, max tokens, context-limit handling, no stale `layers2save`, no hang, empty stdout/stderr surprises               |
+| Option1/Option2 equivalence | later, export same ladder weights to C++ in-graph format; compare greedy streams on identical prompts/KV type (f16) and log near-tie divergences only      |
+
+## 4. Benchmarks and acceptance criteria
+
+Measure on the same box/model/settings as AGENTS §6 (Titan X, 8B Q4_K_M,
+f16 KV, greedy):
+
+| scenario                           | expected cost / measurement target                                                              |
+| ---------------------------------- | ------------------------------------------------------------------------------------------------ |
+| plain graph server baseline        | ~24.6 ms/token decode, ~2.86 ms/token prefill                                                   |
+| Option 2, zero-bias ladder (`r=0`) | backbone decode + HTTP/serialization + capture read + ladder/head Python ms                     |
+| Option 2, trained ladder           | same backbone forward count as baseline; mismatch changes token stream only                     |
+| breakdown per token                | server `timings.prompt_n/cache_n`, HTTP RTT, capture read/parse, ladder fwd, head matmul/argmax  |
+| memory/VRAM/disk                   | server + Python torch head/embeddings/ladder + capture file size per rollout                    |
+
+Expected overhead is dominated by HTTP round-trip and Python ladder + full-vocab
+head matmul, not by capture disk I/O (capture_inline measured +3.1% prefill,
++0.4% decode). On GPU-resident head/ladder aim for roughly 1.1–1.5× plain
+server wall time (more if Python runs on CPU: CPU full head read can be tens
+of ms/token); log actual numbers. Acceptance: correctness gates pass, no
+extra backbone decode per mismatch, zero-bias gate matches greedy, and
+end-to-end overhead is measured and reported.
+
+## 5. Risks / open points to watch
+
+* **Numerical mismatch of Python head vs llama.cpp quantised head**: keep the
+  dequantization identical, f32 accumulation, disable TF32; monitor top-2
+  margins and near-tie flips; document tolerance in gate.
+* **VRAM pressure**: `output.weight` fp16 (~1 GB at 128k×4096) plus server
+  Q4_K_M weights/KV on one GPU can be tight on Titan X; keep token embeddings on
+  CPU (row gather is cheap), consider quantized/fused head matmul or a second
+  GPU; measure before choosing.
+* **Prefix cache invalidation**: `--parallel 1`, same slot, exact token-ID
+  prompts and `cache_prompt` are mandatory; any server-side slot switch or
+  context shift must be detected from `timings`/captured tokens and handled by
+  rebuilding ladder state, not silently accepted.
+* **Single-slot serialisation**: only one request at a time; do not run
+  parallel rollouts against one slot (would interleave prefix caches/captures).
+* **Capture file ordering/visibility**: keep `mark()` byte offsets and parse
+  only complete gzip chunks; handle dummy tokens/ubatch splits as in
+  `capture_inline.read_rollout`; polling timeout if server crashes.
+* **Disk vs RAM**: keep disk for now per current decision; easy later upgrade
+  is a non-blocking raw-f32 shared-memory ring buffer, removing gzip framing
+  and file copies.
+* **Stochastic sampling**: greedy/temp 0 only in this plan; stochastic
+  rejection sampling would need probability-ratio coupling and is out of
+  scope for the first implementation.
 
