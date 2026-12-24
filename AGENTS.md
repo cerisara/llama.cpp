@@ -526,6 +526,8 @@ possible so that it's relatively easy to port it into a new model.
 
 ## Option 2: black-box
 
+(implemented in blackbox/)
+
 The ladder is implemented in python using only an openAI-API access to the backbone LLM.
 At test time:
 - python asks the LLM to generate 1 token y, and captures the backbone activations at the same time
