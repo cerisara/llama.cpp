@@ -217,7 +217,7 @@ static void capture_ubatch(ggml_backend_sched_t sched, const llama_model & model
         if (!warned) {
             warned = true;
             fprintf(stderr, "capture: no capture hook in this arch graph "
-                            "(only nemotron_h and qwen35 are wired)\n");
+                            "(only nemotron_h, qwen35 and qwen2 are wired)\n");
         }
         return;
     }

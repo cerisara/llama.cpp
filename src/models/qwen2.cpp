@@ -68,6 +68,7 @@ llama_model_qwen2::graph::graph(const llama_model & model, const llm_graph_param
 
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
+    ggml_tensor * ladder_prev = nullptr;   // inline capture / in-graph ladder: l_out-K
     for (int il = 0; il < n_layer; ++il) {
         ggml_tensor * inpSA = inpL;
 
@@ -128,6 +129,9 @@ llama_model_qwen2::graph::graph(const llama_model & model, const llm_graph_param
 
         cur = build_cvec(cur, il);
         cb(cur, "l_out", il);
+        if ((model.ladder_w || model.capture) && il == model.ladder_layer) {
+            ladder_prev = cur;
+        }
 
         // input for next layer
         inpL = cur;
@@ -137,6 +141,21 @@ llama_model_qwen2::graph::graph(const llama_model & model, const llm_graph_param
     cur = build_norm(cur,
             model.output_norm, NULL,
             LLM_NORM_RMS, -1);
+
+    if (model.ladder_w && ladder_prev) {
+        // ladder (cppladder graph mode): folded dense side-net
+        ggml_tensor * X = ggml_concat(ctx0, ladder_prev, cur, 0);
+        X = ggml_rms_norm(ctx0, X, 0.0f);
+        cur = ggml_add(ctx0, ggml_mul_mat(ctx0, model.ladder_w, X), cur);
+    }
+
+    if (model.capture && ladder_prev) {
+        // inline capture (CAPTURE_ACTIVS): full l_out-K and result_norm rows
+        ggml_set_output(ladder_prev);
+        ggml_set_output(cur);
+        res->t_capture_lout = ladder_prev;
+        res->t_capture_norm = cur;
+    }
 
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
