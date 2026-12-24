@@ -7,18 +7,18 @@ Only files here: `run_ladder_adastra.py` (stages) and `xp_1gpu.sh` (Slurm job).
 
 ## Cluster facts learned (2026-12-24)
 
-| item                     | value                                                                 |
-| ------------------------ | --------------------------------------------------------------------- |
-| access                   | only through lully: `~/piadastra/bin/adastra-run '<cmd>'`              |
-| job submission           | `sbatch -A cad18201 -C MI250 …` (never `-p`, never `--qos`)            |
-| strictly **1** GPU       | `-c 8 --threads-per-core=1` (1/8 node ⇒ charged "1 GPUs and 31 GB")    |
-| `--gres=gpu:1` alone     | not enough: SHARED-mode node fraction decides the GPU count (`-c 16` ⇒ 2 GPUs) |
-| `HIP_VISIBLE_DEVICES`    | Slurm does **not** set it; overriding it with a physical id (`4`) makes ROCm invisible and llama.cpp silently falls back to CPU (140 ms/token instead of 18) |
+| item                     | value                                                                                                                                                                                                                                   |
+| ------------------------ | ---------------------------------------------------------------------                                                                                                                                                                   |
+| access                   | only through lully: `~/piadastra/bin/adastra-run '<cmd>'`                                                                                                                                                                               |
+| job submission           | `sbatch -A cad18201 -C MI250 …` (never `-p`, never `--qos`)                                                                                                                                                                             |
+| strictly **1** GPU       | `-c 8 --threads-per-core=1` (1/8 node ⇒ charged "1 GPUs and 31 GB")                                                                                                                                                                     |
+| `--gres=gpu:1` alone     | not enough: SHARED-mode node fraction decides the GPU count (`-c 16` ⇒ 2 GPUs)                                                                                                                                                          |
+| `HIP_VISIBLE_DEVICES`    | Slurm does **not** set it; overriding it with a physical id (`4`) makes ROCm invisible and llama.cpp silently falls back to CPU (140 ms/token instead of 18)                                                                            |
 | python                   | no torch in any module: `python3 -m venv --system-site-packages` on `anaconda3/2025.12-2` (py3.13, numpy 2.3.5) then `pip install --index-url https://download.pytorch.org/whl/rocm7.0 torch` → `torch 2.10.0+rocm7.0`, works on gfx90a |
-| network                  | login nodes have internet **only** with `http(s)_proxy=http://proxy-l-adastra.cines.fr:3128` (also needed for pip; `/etc/profile` sets it, `/etc/profile.d/modules.sh` does not) |
-| quota                    | `~` = `/lus/home/PERSO/grp_ccerisara/ccerisara` overflows around ~10 GB: put the 3.8 GB static `.npz`, the 13 GB ROCm venv and pip's cache under the project dir `/lus/home/CT10/cad18201/ccerisara` |
-| `llama.cpp`              | already patched + built on the cluster: `~/llama_new` (`GGML_HIP=ON`, rocm-7.2.0, `build/bin/llama-server`), `gguf-py` there is used by `static_weights` |
-| server flags             | this newer master still accepts `--no-webui`, `--no-warmup`, `--parallel 1`, token-id array prompts |
+| network                  | login nodes have internet **only** with `http(s)_proxy=http://proxy-l-adastra.cines.fr:3128` (also needed for pip; `/etc/profile` sets it, `/etc/profile.d/modules.sh` does not)                                                        |
+| quota                    | `~` = `/lus/home/PERSO/grp_ccerisara/ccerisara` overflows around ~10 GB: put the 3.8 GB static `.npz`, the 13 GB ROCm venv and pip's cache under the project dir `/lus/home/CT10/cad18201/ccerisara`                                    |
+| `llama.cpp`              | already patched + built on the cluster: `~/llama_new` (`GGML_HIP=ON`, rocm-7.2.0, `build/bin/llama-server`), `gguf-py` there is used by `static_weights`                                                                                |
+| server flags             | this newer master still accepts `--no-webui`, `--no-warmup`, `--parallel 1`, token-id array prompts                                                                                                                                     |
 
 ## Run
 

@@ -67,9 +67,11 @@ def _tensor_to_matrix(t, gguf, name: str) -> np.ndarray:
         w = data
     w = np.asarray(w, dtype=np.float32)
     shape = [int(x) for x in t.shape]
+    # GGUF stores ne0..ne3; trailing singletons are not meaningful here.
+    shape = [d for d in shape if d != 1]
     # GGUF shapes are stored as ne0, ne1; the matrix is (vocab, n_embd).
     if len(shape) != 2:
-        raise ValueError("unexpected %s tensor shape %s" % (name, shape))
+        raise ValueError("unexpected %s tensor shape %s" % (name, t.shape))
     n_embd, n_vocab = shape[0], shape[1]
     if w.size != n_embd * n_vocab:
         raise ValueError("size mismatch for %s: %d vs %s" %
@@ -77,6 +79,42 @@ def _tensor_to_matrix(t, gguf, name: str) -> np.ndarray:
     if w.shape != (n_vocab, n_embd):
         w = w.reshape(n_vocab, n_embd)
     return w
+
+
+def _split_part_paths(reader, model_path: str) -> List[str]:
+    """All files of a split GGUF (``name-00001-of-00002.gguf`` conventions).
+
+    gguf-py has no split support, but every part is itself a valid GGUF holding
+    the shared metadata plus only its own tensors, so the wanted tensors are
+    looked up part by part.
+    """
+    paths = [model_path]
+    count = _field_value(reader, "split.count", 1) or 1
+    try:
+        count = int(count)
+    except (TypeError, ValueError):
+        return paths
+    if count <= 1:
+        return paths
+    import re
+    base = os.path.basename(model_path)
+    if not re.search(r"\d{5}-of-\d{5}", base):
+        return paths
+    d = os.path.dirname(os.path.abspath(model_path))
+    for i in range(1, count + 1):
+        name = re.sub(r"\d{5}-of-\d{5}", "%05d-of-%05d" % (i, count), base)
+        p = os.path.join(d, name)
+        if p not in [os.path.abspath(x) for x in paths] and os.path.exists(p):
+            paths.append(p)
+    return paths
+
+
+def _find_tensor(readers, name: str):
+    for rd in readers:
+        for t in rd.tensors:
+            if t.name == name:
+                return rd, t
+    return None, None
 
 
 def extract_static_weights(model_path: str, out_path: Optional[str] = None,
@@ -92,14 +130,20 @@ def extract_static_weights(model_path: str, out_path: Optional[str] = None,
         raise ValueError("dtype must be float32 or float16")
     np_dtype = np.float32 if dtype == "float32" else np.float16
     reader = gguf.GGUFReader(model_path)
-    by_name = {t.name: t for t in reader.tensors}
-    if "token_embd.weight" not in by_name:
+    parts = _split_part_paths(reader, model_path)
+    readers = [reader]
+    for p in parts[1:]:
+        readers.append(gguf.GGUFReader(p))
+    names = set()
+    for rd in readers:
+        names.update(t.name for t in rd.tensors)
+    if "token_embd.weight" not in names:
         raise KeyError("token_embd.weight not found in %s (have %s)" %
-                       (model_path, list(by_name)[:20]))
-    tok_t = by_name["token_embd.weight"]
+                       (model_path, sorted(names)[:20]))
+    tok_t = _find_tensor(readers, "token_embd.weight")[1]
     token_embd = _tensor_to_matrix(tok_t, gguf, "token_embd.weight")
-    if "output.weight" in by_name:
-        out_t = by_name["output.weight"]
+    if "output.weight" in names:
+        out_t = _find_tensor(readers, "output.weight")[1]
         output = _tensor_to_matrix(out_t, gguf, "output.weight")
         tied = False
         out_qtype = str(out_t.tensor_type.name)
@@ -121,6 +165,9 @@ def extract_static_weights(model_path: str, out_path: Optional[str] = None,
         "gguf_path": os.path.abspath(model_path),
         "model_name": _field_value(reader, "general.name", ""),
         "architecture": _field_value(reader, "general.architecture", ""),
+        "block_count": _field_value(
+            reader,
+            "%s.block_count" % _field_value(reader, "general.architecture", "")),
         "n_vocab": int(output.shape[0]),
         "n_embd": int(output.shape[1]),
         "tied": bool(tied),
@@ -131,6 +178,7 @@ def extract_static_weights(model_path: str, out_path: Optional[str] = None,
         "eos_token_id": _field_value(reader, "tokenizer.ggml.eos_token_id"),
         "pad_token_id": _field_value(reader, "tokenizer.ggml.pad_token_id"),
         "file_size": os.path.getsize(model_path),
+        "gguf_parts": [os.path.abspath(p) for p in parts],
     }
     if full_hash:
         meta["sha256"] = _sha256_file(model_path)
