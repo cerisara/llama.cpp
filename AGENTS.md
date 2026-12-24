@@ -814,3 +814,62 @@ end-to-end overhead is measured and reported.
   rejection sampling would need probability-ratio coupling and is out of
   scope for the first implementation.
 
+
+---
+
+# Option 2 status (2026-12-24): implemented, gated, measured
+
+Everything in the plan above exists and runs. `blackbox/` (this repo, root of
+the package) is the Python side; `blackbox/adastra/` holds the cluster runners.
+
+| file                            | what                                                                      |
+| ------------------------------- | ------------------------------------------------------------------------- |
+| `blackbox/static_weights.py`    | GGUF → `token_embd`/`output` extraction (dequant to f16/f32, npz cache); **handles split GGUFs** (`*-NNNNN-of-NNNNN.gguf`: gguf-py has no split support, but every part is a valid GGUF carrying the shared metadata, so tensors are looked up part by part) and 4-D `ne` shapes |
+| `blackbox/ladder_model.py`      | the 2-layer transformer ladder (causal self-attn + causal cross-attn on `l_out-K` then `result_norm`, RoPE, SwiGLU, zero-init output head → bias `b`), numpy **and** torch backends, incremental + full-prefill inference |
+| `blackbox/capture_log.py`       | incremental reader of the `CAPTURE_ACTIVS` framing (`mark`/`read_since`)   |
+| `blackbox/server.py`            | `InlineServer`: run dir with empty `layers2save`, `DETSON_OFF=1 CAPTURE_ACTIVS=… LOGITS_ALL=1`, `/completion` with **token-id array** prompts, `capture_ms`/`http_ms` telemetry |
+| `blackbox/generate.py`          | `decode_prompt_rewrite()`: the Option-2 loop (accepted token = ladder-biased argmax, `prompt_n == 1` asserted at every step) |
+| `blackbox/train.py`             | teacher-forced training of the ladder on captured rollouts + `evaluate_ladder` (accuracy, logloss, margin, **mismatch rate**) |
+| `blackbox/gate.py`              | `--unit`: 5 numpy + 7 torch gates (incremental == full, zero-init == plain backbone, cache-miss repair, …) |
+| `blackbox/bench.py`             | `benchmark_plain`: the plain backbone loop baseline (same HTTP path, no ladder) |
+| `blackbox/adastra/run_ladder_adastra.py` | stage runner (`static capture server plain train decode xp`); `xp` = **one server for all stages** |
+
+## Measured (same 6 sentences / 45–54 next-token positions, train = test by design)
+
+| backbone / box                  | vanilla | ladder | Option 2 | backbone tok | Option 2 tok |
+| ------------------------------- | ------- | ------ | -------- | ------------ |--------------|
+| qwen2.5-0.5b q5_k_m, laptop CPU | 44.4 %  | 100 %  | 100 %    | —            | 91.9 ms      |
+| Qwen3.5-9B Q4_K_M, lully 16c    | 59.3 %  | 100 %  | 100 %    | 294 ms       | 329 ms       |
+| Qwen3.5-9B, adastra 1× MI250X   | 59.3 %  | 100 %  | 100 %    | 18.1 ms      | 27.4 ms      |
+| NemoChonk-95B-A7B UD-Q4_K_XL, 1× MI250X | 40.0 % | 100 % | 100 % | 24.3 ms     | 32.2 ms      |
+
+Per token on the GPU runs: head matmul 3.9–5.4 ms, ladder 4.0 ms, capture read
+0.25 ms, HTTP 17.8–24.3 ms. With the head on CPU the same loop costs
+150–160 ms/token (NumPy full-vocab matmul 98–118 ms) — the head, not the
+capture, is the Option-2 cost. `prompt_n == 1` at every generated step:
+a rejected token never costs an extra backbone forward.
+
+## Gotchas learned while making it work (not in the plan)
+
+* **`LOGITS_ALL` does not exist in newer llama.cpp** (adastra's `llama_new`):
+  the equivalent is `cparams.n_outputs_max`, which defaults to `n_batch` — so
+  full-row capture works there without the env var. It is still required with
+  this checkout's server. Harmless to set in both cases.
+* **A capture tensor must be *in the graph***: `llm_graph_result::set_outputs()`
+  calls `ggml_set_output()` on `t_capture_lout`/`t_capture_norm`, but if no op
+  consumes such a tensor it was never `ggml_build_forward_expand()`ed, is absent
+  from `gf->nodes`, gets no scheduler buffer and
+  `ggml_backend_sched_get_tensor_backend()` returns `NULL` → the capture
+  silently writes nothing (`capture: tensor has no backend`). This bit
+  `nemochonk` (neither capture tensor has a consumer); the `qwen35` /
+  `nemotron-h` / `qwen2` hooks are now hardened with `ggml_build_forward_expand`
+  too. Patch + diagnosis: `blackbox/adastra/nemochonk_capture.patch`,
+  `blackbox/adastra/dbg_capture.py` (one-request smoke test, `CAPTURE_PROF=1`).
+* **Arch hooks present in this checkout**: `nemotron-h`, `qwen35`, `qwen2`.
+  `nemochonk` (not in this base) is patched only in adastra's `$BASE/llama_new`.
+* **For 50 GB models the server load dominates**: 53 GB from Lustre cold =
+  477–504 s per `llama-server` start (the 9 B takes 8 s). Use the composite
+  `xp` stage / one long-lived `InlineServer` per job.
+* Adastra Slurm (SHARED mode): the **memory** request also scales the GPU count
+  (`--mem=100G` ⇒ charged 4 GPUs). For exactly one MI250X package:
+  `-C MI250 -N 1 --gres=gpu:1 -c 8 --threads-per-core=1 --mem=30G`.
