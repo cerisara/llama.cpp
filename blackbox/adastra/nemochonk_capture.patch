@@ -1,0 +1,23 @@
+--- /lus/home/PERSO/grp_ccerisara/ccerisara/llama_new/src/models/nemochonk.cpp.orig	2026-12-24 17:14:58.000000000 +0100
++++ /lus/home/PERSO/grp_ccerisara/ccerisara/llama_new/src/models/nemochonk.cpp	2026-12-24 17:14:58.000000000 +0100
+@@ -223,6 +223,9 @@
+     auto * x = draft ? build_mtp(inp) : build_trunk(inp);
+     if (model.capture && !draft && res->t_capture_lout != nullptr) {
+         // inline capture (CAPTURE_ACTIVS): result_norm (pre-ladder) + l_out-K
++        // NEMO_CAPTURE_FIX: keep the full-row (uncropped) tensor in the graph.
++        ggml_set_output(x);
++        ggml_build_forward_expand(gf, x);
+         res->t_capture_norm = x;
+     }
+     if (crop_before_nextn(ids)) {
+@@ -288,6 +291,10 @@
+             ggml_tensor * cap = build_lora_mm(model.hc_head_read, streams);
+             cap = ggml_reshape_2d(ctx0, cap, n_embd, n_tokens);
+             cb(cap, "l_out_capture", il);
++            // NEMO_CAPTURE_FIX: nothing consumes cap, so the graph builder would
++            // drop it and ggml_backend_sched_get_tensor_backend() returns NULL.
++            ggml_set_output(cap);
++            ggml_build_forward_expand(gf, cap);
+             res->t_capture_lout = cap;
+         }
+     }

@@ -150,9 +150,13 @@ llama_model_qwen2::graph::graph(const llama_model & model, const llm_graph_param
     }
 
     if (model.capture && ladder_prev) {
-        // inline capture (CAPTURE_ACTIVS): full l_out-K and result_norm rows
+        // inline capture (CAPTURE_ACTIVS): full l_out-K and result_norm rows.
+        // set_output keeps the buffers alive, build_forward_expand makes sure the
+        // tensors are part of the graph even if no later op consumes them.
         ggml_set_output(ladder_prev);
         ggml_set_output(cur);
+        ggml_build_forward_expand(gf, ladder_prev);
+        ggml_build_forward_expand(gf, cur);
         res->t_capture_lout = ladder_prev;
         res->t_capture_norm = cur;
     }

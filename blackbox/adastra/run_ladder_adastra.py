@@ -21,13 +21,14 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 HOME = os.environ.get("BB_BASE", "/lus/home/PERSO/grp_ccerisara/ccerisara")
 REPO = os.path.join(HOME, "llama_new")
-MODEL = os.path.join(HOME, "ggufs", "Qwen3.5-9B-Q4_K_M.gguf")
-BIN = os.path.join(REPO, "build", "bin", "llama-server")
+NAME = os.environ.get("BB_NAME", "qwen35-9b")
+MODEL = os.environ.get("BB_MODEL", os.path.join(HOME, "ggufs", "Qwen3.5-9B-Q4_K_M.gguf"))
+BIN = os.environ.get("BB_BIN", os.path.join(REPO, "build", "bin", "llama-server"))
 GGUFPY = os.path.join(REPO, "gguf-py")
 TESTDIR = os.environ.get("BB_TESTDIR", os.path.join(HOME, "ladder_9b_adastra"))
-STATIC = os.path.join(TESTDIR, "qwen35-9b.static.npz")
-ROLL = os.path.join(TESTDIR, "rollouts.pkl")
-CKPT = os.path.join(TESTDIR, "ladder9b.pt")
+STATIC = os.path.join(TESTDIR, "%s.static.npz" % NAME)
+ROLL = os.path.join(TESTDIR, "rollouts_%s.pkl" % NAME)
+CKPT = os.path.join(TESTDIR, "ladder_%s.pt" % NAME)
 
 D = [
     "France's capital city is Paris.",
@@ -56,7 +57,9 @@ def mk_server(args, env_extra=None):
     env = {"LOGITS_ALL": "1"}
     env.update(env_extra or {})
     return InlineServer(model=MODEL, server_bin=BIN, ngl=args.ngl, ctx=args.ctx,
-                        n_threads=args.threads, env=env, health_timeout=900,
+                        n_threads=args.threads, env=env,
+                        health_timeout=float(os.environ.get("BB_HEALTH_TIMEOUT", "900")),
+                        request_timeout=float(os.environ.get("BB_REQ_TIMEOUT", "900")),
                         cleanup=False)
 
 
@@ -77,14 +80,16 @@ def stage_static(args):
     return 0
 
 
-def stage_capture(args):
+def stage_capture(args, srv=None):
     from blackbox.server import InlineServer
     static = load_static()
     print("static", static.token_embd.shape, static.output.shape, static.token_embd.dtype)
-    srv = mk_server(args)
-    t0 = time.time()
-    srv.start()
-    print("server up in %.2f s at %s" % (time.time() - t0, srv.run_dir))
+    own = srv is None
+    if own:
+        srv = mk_server(args)
+        t0 = time.time()
+        srv.start()
+        print("server up in %.2f s at %s" % (time.time() - t0, srv.run_dir))
     rollouts, http, cap, prefill_ms, decode_ms = [], [], [], [], []
     match_final = 0
     try:
@@ -116,7 +121,8 @@ def stage_capture(args):
                   % (si, len(toks), sampled, int(pred), int(pred) == sampled,
                      r["http_ms"], r["capture_ms"], text))
     finally:
-        srv.stop()
+        if own:
+            srv.stop()
     correct = total = 0
     ll, margins = [], []
     for r in rollouts:
@@ -146,11 +152,15 @@ def stage_capture(args):
     return 0
 
 
-def stage_server(args):
+def stage_server(args, srv=None):
     rollouts = pickle.load(open(ROLL, "rb"))
     static = load_static()
-    srv = mk_server(args)
-    srv.start()
+    own = srv is None
+    if own:
+        srv = mk_server(args)
+        t0 = time.time()
+        srv.start()
+        print("server up in %.2f s" % (time.time() - t0))
     correct = total = agree = 0
     http, mism = [], []
     try:
@@ -169,7 +179,8 @@ def stage_server(args):
                 agree += int(int(sp) == tok)
                 mism.append((ri, i, int(sp), tok, tgt))
     finally:
-        srv.stop()
+        if own:
+            srv.stop()
     out = {"all_pos_accuracy": correct / total, "correct": correct, "total": total,
            "static_server_agreement": agree / total,
            "mean_http_ms": float(np.mean(http)),
@@ -182,12 +193,16 @@ def stage_server(args):
     return 0
 
 
-def stage_plain(args):
+def stage_plain(args, srv=None):
     """Plain backbone loop (no ladder) with prefix cache: the Option-2 baseline."""
     from blackbox.bench import benchmark_plain
     rollouts = pickle.load(open(ROLL, "rb"))
-    srv = mk_server(args)
-    srv.start()
+    own = srv is None
+    if own:
+        srv = mk_server(args)
+        t0 = time.time()
+        srv.start()
+        print("server up in %.2f s" % (time.time() - t0))
     allhttp, n, wall = [], 0, 0.0
     try:
         for r in rollouts:
@@ -197,7 +212,8 @@ def stage_plain(args):
             n += p["n_steps"]
             wall += p["wall_ms"]
     finally:
-        srv.stop()
+        if own:
+            srv.stop()
     out = {"tokens": n, "wall_ms": wall, "ms_per_token": wall / max(1, n),
            "http_mean_ms": float(np.mean(allhttp)),
            "http_median_ms": float(np.median(allhttp)),
@@ -239,17 +255,19 @@ def stage_train(args):
     return 0
 
 
-def stage_decode(args):
+def stage_decode(args, srv=None):
     _threads(args)
     from blackbox.ladder_model import load_ladder
     from blackbox.generate import decode_prompt_rewrite
     rollouts = pickle.load(open(ROLL, "rb"))
     static = load_static()
     ladder = load_ladder(CKPT, device=args.device)
-    srv = mk_server(args)
-    t0 = time.time()
-    srv.start()
-    print("server up in %.2f s" % (time.time() - t0))
+    own = srv is None
+    if own:
+        srv = mk_server(args)
+        t0 = time.time()
+        srv.start()
+        print("server up in %.2f s" % (time.time() - t0))
     steps = match = mism = 0
     wall = 0.0
     tel = []
@@ -290,14 +308,51 @@ def stage_decode(args):
         json.dump(out, open(os.path.join(TESTDIR, "option2%s.json" % args.tag), "w"), indent=2)
         print("OPTION2", json.dumps(out, indent=2))
     finally:
-        srv.stop()
+        if own:
+            srv.stop()
     return 0
+
+
+def stage_xp(args):
+    """One server for every stage: the model load of a 50 GB GGUF dominates.
+
+    Order: capture -> server-vs-static -> plain baseline -> (server idle) train
+    -> decode. Training needs no server, so the same instance is reused for the
+    decode stage instead of paying another multi-minute model load.
+    """
+    from blackbox.server import InlineServer
+    srv = mk_server(args)
+    t0 = time.time()
+    srv.start()
+    print("server up in %.2f s at %s" % (time.time() - t0, srv.run_dir))
+    rc = 0
+    try:
+        for fn in (stage_capture, stage_server, stage_plain):
+            try:
+                rc |= fn(args, srv=srv)
+            except Exception as exc:
+                rc |= 1
+                print("STAGE %s failed: %r" % (fn.__name__, exc), flush=True)
+        rc |= stage_train(args)
+        rc |= stage_decode(args, srv=srv)
+        if args.device != "cpu":
+            import copy
+            a2 = copy.copy(args)
+            a2.device = "cpu"
+            a2.tag = args.tag + "_cpu"
+            try:
+                rc |= stage_decode(a2, srv=srv)
+            except Exception as exc:
+                print("STAGE decode_cpu failed: %r" % exc, flush=True)
+    finally:
+        srv.stop()
+    return rc
 
 
 def main():
     global CKPT
     ap = argparse.ArgumentParser()
-    ap.add_argument("stage", choices=["static", "capture", "server", "plain", "train", "decode"])
+    ap.add_argument("stage", choices=["static", "capture", "server", "plain", "train", "decode", "xp"])
     ap.add_argument("--epochs", type=int, default=140)
     ap.add_argument("--lr", type=float, default=3e-3)
     ap.add_argument("--ngl", type=int, default=999)
@@ -319,6 +374,8 @@ def main():
         return stage_plain(a)
     if a.stage == "train":
         return stage_train(a)
+    if a.stage == "xp":
+        return stage_xp(a)
     return stage_decode(a)
 
 

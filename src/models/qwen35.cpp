@@ -224,9 +224,13 @@ llama_model_qwen35::graph::graph(const llama_model & model, const llm_graph_para
 
     if (model.capture && ladder_prev) {
         // inline capture (CAPTURE_ACTIVS): result_norm BEFORE the ladder add +
-        // the full l_out-K rows, kept alive via ggml_set_output()
+        // the full l_out-K rows, kept alive via ggml_set_output() +
+        // ggml_build_forward_expand() (expand = they enter gf even when no other
+        // op consumes them; see blackbox/adastra/nemochonk_capture.patch)
         ggml_set_output(ladder_prev);
         ggml_set_output(cur);
+        ggml_build_forward_expand(gf, ladder_prev);
+        ggml_build_forward_expand(gf, cur);
         res->t_capture_lout = ladder_prev;
         res->t_capture_norm = cur;
     }

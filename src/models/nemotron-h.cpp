@@ -234,9 +234,15 @@ llama_model_nemotron_h::graph::graph(const llama_model & model, const llm_graph_
     if (model.capture && ladder_prev) {
         // inline capture (CAPTURE_ACTIVS): result_norm BEFORE the ladder add +
         // the full l_out-K rows. ggml_set_output() keeps their buffers alive so
-        // llama_context can read them after the compute (no eval callback).
+        // llama_context can read them after the compute (no eval callback);
+        // ggml_build_forward_expand() is what puts them in the graph at all - a
+        // capture tensor that no other op consumes would otherwise be dropped by
+        // the builder and ggml_backend_sched_get_tensor_backend() returns NULL
+        // (see blackbox/adastra/nemochonk_capture.patch).
         ggml_set_output(ladder_prev);
         ggml_set_output(cur);
+        ggml_build_forward_expand(gf, ladder_prev);
+        ggml_build_forward_expand(gf, cur);
         res->t_capture_lout = ladder_prev;
         res->t_capture_norm = cur;
     }
