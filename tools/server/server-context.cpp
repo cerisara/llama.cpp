@@ -51,7 +51,6 @@ static common_speculative_output_limits server_output_limits(const common_params
         const int32_t n_out = std::max(1, params.n_batch);
         return { n_out, n_out };
     }
-
     if (params.embedding ||
             (params.pooling_type != LLAMA_POOLING_TYPE_UNSPECIFIED && params.pooling_type != LLAMA_POOLING_TYPE_NONE)) {
         return { params.n_batch, 1 };
