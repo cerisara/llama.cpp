@@ -5,7 +5,7 @@ checkout: it carries a working-tree patch used by the "ladder" side-network
 research (test-time adaptation / rejection-sampling post-training of a frozen
 quantized LLM), and it is normally **in use by live experiments**.
 
-## 1. What this fork is for
+## 1. What this fork is currently
 
 The research (see `../researchplm/ladder/` and `../researchplm/luciole/`)
 freezes a quantized backbone (served by `llama-server`) and adds a small dense
@@ -503,3 +503,18 @@ Mode A+ code lives in the **other** worktree
 * Stale `/dev/shm/ring_buffer_demo` and `/dev/shm/sem.*` survive crashes;
   `xllamacpp.py` cleans the semaphores, the shm segment is `ftruncate`d on
   reuse. If a server seems deadlocked at startup, check for a leftover client.
+
+# TODO: transformer-ladder within GGML graph
+
+Enhance the ladder: it must not be any more a simple MLP, but rather a 2-layers
+transformer decoder, which takes as inputs the seq of backbone token embeddings (the
+ladder does not have its own embeddings matrix) and cross-attends the seq of
+activations from the backbone; so, assuming layers2save=(toknods, Lmid, Llast):
+- the first layer of the ladder cross-attends Lmid
+- the second layer of the ladder cross-attends Llast
+Of course, there is also a self-attention in each ladder layer.
+Then, the output of the ladder is added as a bias at the output of the backbone, as before.
+
+This ladder shall be implemented both in C++ inside the GGML graph (for test time)
+and in python to be trained on the activations captured from capture_inline.
+
