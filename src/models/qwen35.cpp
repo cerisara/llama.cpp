@@ -193,7 +193,7 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
 
         ggml_build_forward_expand(gf, cur);
 
-        const bool crop_last = il == n_layer - 1 && crop_before_nextn(inp_out_ids);
+        const bool crop_last = il == n_layer - 1 && crop_before_nextn(inp_out_ids) && !model.capture;
 
         // Determine layer type and build appropriate attention mechanism
         if (hparams.is_recr(il)) {
@@ -233,12 +233,28 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
         cur = build_cvec(cur, il);
         cb(cur, "l_out", il);
 
+        // ladder / inline capture (CAPTURE_ACTIVS): remember the l_out-K block row
+        if (model.capture && il == model.ladder_layer) {
+            res->t_capture_lout = cur;
+        }
+
         // Input for next layer
         inpL = cur;
     }
     cur = inpL;
 
     cur = build_norm(cur, model.output_norm, nullptr, LLM_NORM_RMS, -1);
+
+    if (model.capture) {
+        // inline capture (CAPTURE_ACTIVS): result_norm full rows BEFORE any
+        // output cropping, then crop the normal output path as usual.
+        if (res->t_capture_lout != nullptr) {
+            res->t_capture_norm = cur;
+        }
+        if (crop_before_nextn(inp_out_ids)) {
+            cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+        }
+    }
 
     cb(cur, "h_nextn", -1);
     res->t_h_nextn = cur;

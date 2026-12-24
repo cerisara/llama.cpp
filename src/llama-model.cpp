@@ -25,6 +25,7 @@
 #include <cassert>
 #include <cfloat>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <cmath>
@@ -1579,6 +1580,17 @@ void llama_prec_policy::load(llama_model_loader & ml, const llama_model & model)
 }
 
 llama_model::llama_model(const llama_model_params & params) : params(params), pimpl(std::make_unique<impl>()) {
+    {
+        const char * cap = getenv("CAPTURE_ACTIVS");
+        capture = cap != nullptr && *cap != '\0';
+        const char * e = getenv("LADDER_LAYER");
+        ladder_layer = e ? atoi(e) : 19;
+        if (capture) {
+            fprintf(stderr, "capture: CAPTURE_ACTIVS=%s (l_out-%d + result_norm, "
+                            "written after every ubatch; no callback, no shm)\n",
+                    cap, ladder_layer);
+        }
+    }
     if (params.tensor_split != nullptr) {
         // llama_model_params stores tensor_split as a borrowed pointer, but the model
         // may need it later for tensor-parallel KV-cache split metadata.

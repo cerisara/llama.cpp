@@ -221,6 +221,10 @@ llama_model_nemochonk::graph::graph(const llm_graph_params & params) :
     auto * inp = build_inp_mem_hybrid();
     auto * ids = build_inp_out_ids();
     auto * x = draft ? build_mtp(inp) : build_trunk(inp);
+    if (model.capture && !draft && res->t_capture_lout != nullptr) {
+        // inline capture (CAPTURE_ACTIVS): result_norm (pre-ladder) + l_out-K
+        res->t_capture_norm = x;
+    }
     if (crop_before_nextn(ids)) {
         x = ggml_get_rows(ctx0, x, ids);
     }
@@ -276,6 +280,16 @@ ggml_tensor * llama_model_nemochonk::graph::build_trunk(llm_graph_input_mem_hybr
             write(l.hc_ffn_mix, l.hc_ffn_write, cur);
         }
         cb(streams, "l_out", il);
+
+        if (model.capture && il == model.ladder_layer) {
+            // inline capture (CAPTURE_ACTIVS): collapse the hyper-connection
+            // streams to a [n_embd, n_tokens] residual row with the learned
+            // hc_head_read projection, without the final output norm.
+            ggml_tensor * cap = build_lora_mm(model.hc_head_read, streams);
+            cap = ggml_reshape_2d(ctx0, cap, n_embd, n_tokens);
+            cb(cap, "l_out_capture", il);
+            res->t_capture_lout = cap;
+        }
     }
     return read(model.hc_head_read, model.output_norm, -1);
 }

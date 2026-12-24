@@ -73,6 +73,10 @@ target_compile_features   (llama PRIVATE cxx_std_17) # don't bump
 find_package(Threads REQUIRED)
 target_link_libraries(llama PUBLIC ggml PRIVATE Threads::Threads)
 
+# inline activation capture (CAPTURE_ACTIVS): the gzip chunk writer uses zlib
+find_package(ZLIB REQUIRED)
+target_link_libraries(llama PRIVATE ZLIB::ZLIB)
+
 if (BUILD_SHARED_LIBS)
     set_target_properties(llama PROPERTIES POSITION_INDEPENDENT_CODE ON)
     target_compile_definitions(llama PRIVATE LLAMA_BUILD)

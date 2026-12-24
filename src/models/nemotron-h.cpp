@@ -238,7 +238,7 @@ llama_model_nemotron_h::graph::graph(const llm_graph_params & params) :
             cur = build_ffn_layer(cur, il);
         }
 
-        if (il == n_layer - 1 && crop_before_nextn(inp_out_ids) && !extract_final_inp) {
+        if (il == n_layer - 1 && crop_before_nextn(inp_out_ids) && !extract_final_inp && !model.capture) {
             cur   = ggml_get_rows(ctx0, cur, inp_out_ids);
             inpSA = ggml_get_rows(ctx0, inpSA, inp_out_ids);
         }
@@ -255,12 +255,23 @@ llama_model_nemotron_h::graph::graph(const llm_graph_params & params) :
     if (extract_final_inp) {
         res->t_layer_inp[n_layer] = cur;
 
-        if (crop_before_nextn(inp_out_ids)) {
+        if (crop_before_nextn(inp_out_ids) && !model.capture) {
             cur = ggml_get_rows(ctx0, cur, inp_out_ids);
         }
     }
 
     cur = build_norm(cur, model.output_norm, NULL, LLM_NORM_RMS, -1);
+
+    if (model.capture) {
+        // inline capture (CAPTURE_ACTIVS): result_norm full rows BEFORE any
+        // output cropping, then crop the normal output path as usual.
+        if (res->t_capture_lout != nullptr) {
+            res->t_capture_norm = cur;
+        }
+        if (crop_before_nextn(inp_out_ids)) {
+            cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+        }
+    }
 
     // seed for the MTP/NextN draft head
     cb(cur, "h_nextn", -1);
@@ -347,6 +358,11 @@ ggml_tensor * llama_model_nemotron_h::graph::build_ffn_layer(ggml_tensor * cur, 
 
     cur = build_cvec(cur, il);
     cb(cur, "l_out", il);
+
+    // ladder / inline capture (CAPTURE_ACTIVS): remember the l_out-K block row
+    if (model.capture && il == model.ladder_layer) {
+        res->t_capture_lout = cur;
+    }
 
     return cur;
 }

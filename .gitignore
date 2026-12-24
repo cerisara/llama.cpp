@@ -154,3 +154,5 @@ AGENTS.local.md
 /.agents/
 /.dsh/
 .pi/SYSTEM.md
+layers2save
+detembeds.bin

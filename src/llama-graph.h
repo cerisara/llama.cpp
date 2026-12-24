@@ -1035,6 +1035,10 @@ public:
     ggml_tensor * get_embd_span()   const { return t_embd_span; }
     ggml_tensor * get_h_nextn()     const { return t_h_nextn; }
 
+    // inline activation capture (CAPTURE_ACTIVS, see llama-context.cpp)
+    ggml_tensor * get_capture_lout() const { return t_capture_lout; }
+    ggml_tensor * get_capture_norm() const { return t_capture_norm; }
+
     ggml_tensor * get_layer_inp(int il) const { return t_layer_inp[il]; }
 
     ggml_cgraph  * get_gf()  const { return gf; }
@@ -1076,6 +1080,13 @@ public:
     ggml_tensor * t_embd_pooled = nullptr;
     ggml_tensor * t_embd_span   = nullptr; // [n_embd_out or 1, n_pooled], one row per span
     ggml_tensor * t_h_nextn     = nullptr; // [n_embd, n_outputs] hidden state before final output norm
+
+    // inline capture (CAPTURE_ACTIVS): full-row tensors of the mid-layer block
+    // output (l_out-K) and of result_norm BEFORE the ladder injection.
+    // Both are marked GGML_TENSOR_FLAG_OUTPUT so their buffers survive the
+    // graph compute and can be read by llama_context after llama_decode().
+    ggml_tensor * t_capture_lout = nullptr; // [n_embd, n_tokens]
+    ggml_tensor * t_capture_norm = nullptr; // [n_embd, n_tokens]
 
     std::vector<ggml_tensor *> t_layer_inp;
 

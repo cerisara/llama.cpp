@@ -836,6 +836,12 @@ struct llama_model {
 
     llama_hadamard hdmd;
 
+    // inline activation capture (CAPTURE_ACTIVS): arch graphs keep l_out-K and
+    // result_norm alive and llama_context appends them (with the token ids) to
+    // the file, in the same gzip-chunk format as xllamacpp.py.
+    bool capture      = false;
+    int  ladder_layer = 19; // l_out-K captured / ladder injection layer
+
     llama_weight_scales w_scales;
 
     // see llama_model_set_attn_rot
