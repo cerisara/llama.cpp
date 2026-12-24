@@ -172,9 +172,13 @@ Per-token cost (45 tokens, median over steps):
 | -------------------------------- | ------- | ----------- | ------------ | ------ | ----------- |
 | plain backbone loop (no ladder)  | 24.3 ms | 24.3 ms     | —            | —      | —           |
 | Option 2, ladder+head on MI250X  | 32.2 ms | 24.3 ms     | 0.24 ms      | 4.0 ms | 3.9 ms      |
+| Option 2, ladder+head on CPU     | 160.3 ms | 57.3 ms    | 0.29 ms      | 5.5 ms | 97.7 ms     |
 
-(The mean, 45.3 ms/token, carries the one-off 486 ms of uploading the 3.2 GB
-fp32 head to the GPU at the first step.)
+(The mean of the GPU variant, 45.3 ms/token, carries the one-off 486 ms of
+uploading the 3.2 GB fp32 head to the GPU at the first step; job 6407457 did
+the CPU variant with the same checkpoint: accuracy identical, 100 % (45/45),
+but the multithreaded NumPy head also slows the *server* down — HTTP 24 →
+57 ms — because both compete for the 8 cores.)
 
 ## Two models, one GPU — what changed
 
@@ -186,6 +190,7 @@ fp32 head to the GPU at the first step.)
 | ladder forward              | 4.0 ms                    | 4.0 ms                             |
 | capture read                | 0.25 ms                   | 0.24 ms                            |
 | Option-2 overhead           | ≈ 9 ms/token              | ≈ 8 ms/token                       |
+| Option 2 with head on CPU   | 150.8 ms/token            | 160.3 ms/token                     |
 | static extraction           | 39 s / 4.07 GB            | 99 s / 3.22 GB                     |
 | server startup              | 8 s                       | 477 s                              |
 | vanilla accuracy            | 61.1 %                    | 40.0 %                             |
