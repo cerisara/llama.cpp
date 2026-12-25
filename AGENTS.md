@@ -873,3 +873,15 @@ a rejected token never costs an extra backbone forward.
 * Adastra Slurm (SHARED mode): the **memory** request also scales the GPU count
   (`--mem=100G` ⇒ charged 4 GPUs). For exactly one MI250X package:
   `-C MI250 -N 1 --gres=gpu:1 -c 8 --threads-per-core=1 --mem=30G`.
+
+Work plan:
+
+All of the following TODOs must be run on Adastra!
+
+- [ ] TODO1: eval mistral5-nano on the tasks multi_turn and irrelevance from https://github.com/ShishirPatil/gorilla/tree/main/berkeley-function-call-leaderboard
+- [ ] TODO2: implement 100 procedural environments that ressemble the BFCL
+  tasks to train a ladder; they must be hard enough so that our LLM can learn
+  something but easy enough so that our LLM can still generate a correct trajectory from time to time
+- [ ] TODO3: train a ladder on top of mistral5-nano using the above blackbox approach (option 2)
+- [ ] TODO4: eval the ladder on BFCL for comparison
+
