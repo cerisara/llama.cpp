@@ -203,3 +203,100 @@ structure: one backbone forward per accepted token, no wasted forward on the
 rejected one. The head agreement is exact here because both `token_embd` and
 `output` are Q8_0 (the 9B's `output` is Q6_K, which is what flipped the one
 near-tie there).
+
+---
+
+# BFCL V4 evaluation: Mistral5-Nano / NemoChonk-95B-A7B
+
+Official BFCL V4 (`bfcl generate` + `bfcl evaluate`) against the local
+`llama-server --jinja` native tool-calling endpoint. Model config
+`mistral5-nano-FC` (`OpenAICompletionsHandler` subclass that strips
+`reasoning_content` from chat history); runner `bfcl_eval_adastra.py`,
+Slurm job `bfcl_eval.sh`.
+
+## Full run (1 × MI250X)
+
+- Categories: `irrelevance` (240) + `multi_turn_base` (200),
+  `multi_turn_miss_func` (200), `multi_turn_miss_param` (200),
+  `multi_turn_long_context` (200) = 1,040 entries.
+- Server: 4 parallel slots × 32,768 ctx (`--ctx 131072 --parallel 4`),
+  f16 KV, greedy, `-n 2048`.
+- Main job `6422353`: **6 h 46 m 03 s** wall (including 7 m 55 s model load;
+  800 multi-turn entries generated in 6 h 37 m 09 s, then scored).
+- Long-context repair job `6427850`: **33 m 52 s** wall (including 8 m 05 s
+  model load), re-ran the 13 `multi_turn_long_context` entries whose requests
+  exceeded 32,768 tokens (up to ~88k tokens) with 1 slot × 131,072 ctx.
+- Total wall time for the complete evaluation: **≈ 7 h 20 m** on 1× MI250X.
+
+## Scores
+
+| category                  | full-set acc. | Bshort acc. | Bshort correct |
+| ------------------------- | ------------: | ----------: | -------------: |
+| `irrelevance`             |       83.33 % |      75.0 % |          15/20 |
+| `multi_turn_base`         |       63.00 % |      70.0 % |           7/10 |
+| `multi_turn_miss_func`    |       54.00 % |      60.0 % |           6/10 |
+| `multi_turn_miss_param`   |       46.00 % |      40.0 % |           4/10 |
+| `multi_turn_long_context` |       56.00 % |      80.0 % |           8/10 |
+| **Multi-turn overall**    |   **54.75 %** |  **62.5 %** |      **25/40** |
+| **All Bshort entries**    |             — | **66.67 %** |      **40/60** |
+
+`Bshort` is the deterministic 60-entry ~30-minute subset defined in
+`AGENTS.md` and `bfcl_subset_30min.json`. Its scores above were extracted from
+the existing full-run `*_score.json` failure logs **without re-running the
+model** (each score file's line 1 is the accuracy summary; each following line
+is one failed entry).
+
+Bshort wrong IDs:
+
+- `irrelevance`: `115`, `160`, `228`, `43`, `65`
+- `multi_turn_base`: `194`, `51`, `62`
+- `multi_turn_miss_func`: `179`, `196`, `49`, `88`
+- `multi_turn_miss_param`: `115`, `147`, `178`, `62`, `73`, `75`
+- `multi_turn_long_context`: `79`, `84`
+
+---
+
+# Ladder Option-2 BFCL Bshort eval (job `6440851`, 4 x 1 MI250X shards)
+
+Checkpoint: `xp/data/rl_envs/ladder_rl_envs_lr1em05.pt` (RL lr=1e-5).
+Runner: `bfcl_ladder_adastra.py` (OpenAI-compatible proxy: `/apply-template` +
+`/tokenize` → slot erase → Option-2 capture/rewrite decode → parse
+`[THINK]`/`[TOOL_CALLS]`), 4 shard jobs, then combined BFCL `evaluate`.
+
+| category                  | plain Bshort | ladder Bshort | delta |
+| ------------------------- | -----------: | ------------: | ----: |
+| `irrelevance`             |      75.0 % (15/20) | **80.0 % (16/20)** | +5.0 pp |
+| `multi_turn_base`         |      70.0 % (7/10)  | 70.0 % (7/10)  | 0 |
+| `multi_turn_miss_func`    |      60.0 % (6/10)  | 50.0 % (5/10)  | -10.0 pp |
+| `multi_turn_miss_param`   |      40.0 % (4/10)  | 40.0 % (4/10)  | 0 |
+| `multi_turn_long_context` |      80.0 % (8/10)  | **0.0 % (0/10)** | -80.0 pp |
+| **Multi-turn overall**    | **62.5 % (25/40)** | **40.0 % (16/40)** | -22.5 pp |
+| **All 60 Bshort entries** | **66.67 % (40/60)** | **53.33 % (32/60)** | -13.33 pp |
+
+402 proxy requests, 1.65 M prompt tokens, 136.7 k generated tokens; 397/402
+stopped on EOS (5 hit `max_new_tokens`). Results: `project_ladder_subset30/`.
+
+---
+
+# Ladder Option-2 BFCL Bshort eval, long-context RL checkpoint (job `6443068`)
+
+Checkpoint: `xp/data/rl_envs_long/ladder_rl_envs.pt` (20-env RL with
+`max_len=8192`, final step 300; best val was step 200 but only the final
+checkpoint was saved). 4 x 1 MI250X shards (`bfcl_ladder_long_shard.sh`),
+merged with `bfcl_ladder_long_combine.sh`.
+
+| category                  | plain Bshort | ladder (short RL) | ladder (long RL) | delta vs plain |
+| ------------------------- | -----------: | ----------------: | ---------------: | -------------: |
+| `irrelevance`             | 75.0 % (15/20) | 80.0 % (16/20) | 75.0 % (15/20) | 0 |
+| `multi_turn_base`         | 70.0 % (7/10)  | 70.0 % (7/10)  | 70.0 % (7/10)  | 0 |
+| `multi_turn_miss_func`    | 60.0 % (6/10)  | 50.0 % (5/10)  | **70.0 % (7/10)** | +10.0 pp |
+| `multi_turn_miss_param`   | 40.0 % (4/10)  | 40.0 % (4/10)  | 30.0 % (3/10)  | -10.0 pp |
+| `multi_turn_long_context` | 80.0 % (8/10)  | 0.0 % (0/10)   | **60.0 % (6/10)** | -20.0 pp |
+| **Multi-turn overall**    | **62.5 % (25/40)** | **40.0 % (16/40)** | **57.5 % (23/40)** | -5.0 pp |
+| **All 60 Bshort entries** | **66.67 % (40/60)** | **53.33 % (32/60)** | **63.33 % (38/60)** | -3.33 pp |
+
+471 proxy requests, 2.40 M prompt tokens, 162.7 k generated tokens; 463/471
+stopped on EOS (8 hit `max_new_tokens`); max prompt 25,993 tokens, mismatch
+rate 4.54%. Long-context category recovered 0% -> 60% after raising
+`max_len` to 8192 and adding the 10 very-long-context environments. Results:
+`project_ladder_long_subset30/`; shards: `project_ladder_long_shard{0..3}/`.

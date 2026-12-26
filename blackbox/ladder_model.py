@@ -623,8 +623,28 @@ if _HAS_TORCH:
             h = self._project_input(x)
             dh = cfg.d_model // cfg.n_heads
             scale = 1.0 / math.sqrt(dh)
-            causal = torch.triu(torch.ones((T, T), dtype=torch.bool, device=x.device), 1)
+            use_sdpa = hasattr(F, "scaled_dot_product_attention")
+            causal = (None if use_sdpa else
+                      torch.triu(torch.ones((T, T), dtype=torch.bool,
+                                            device=x.device), 1))
             positions = torch.arange(T, device=x.device).unsqueeze(0).expand(B, T)
+
+            def _attend(q, k, v):
+                # q, k, v are (B, T, H, dh); SDPA avoids materializing the
+                # O(B*H*T^2) attention matrix, which is essential for T=8192.
+                if use_sdpa:
+                    out = F.scaled_dot_product_attention(
+                        q.transpose(1, 2), k.transpose(1, 2),
+                        v.transpose(1, 2), attn_mask=None, dropout_p=0.0,
+                        is_causal=True)
+                    return out.transpose(1, 2).reshape(B, T, cfg.d_model)
+                scores = torch.einsum("bthd,bshd->bhts", q, k) * scale
+                scores = scores.masked_fill(causal[None, None, :, :],
+                                            float("-inf"))
+                attn = torch.softmax(scores, dim=-1)
+                return torch.einsum("bhts,bshd->bthd", attn, v).reshape(
+                    B, T, cfg.d_model)
+
             caches = ({"self_k": [], "self_v": [], "cross_k": [], "cross_v": []}
                       if collect_caches else None)
             for li, layer in enumerate(self.layers):
@@ -636,20 +656,14 @@ if _HAS_TORCH:
                 if cfg.pos_encoding == "rope":
                     q = _rope_t(q, positions, cfg.rope_theta)
                     k = _rope_t(k, positions, cfg.rope_theta)
-                scores = torch.einsum("bthd,bshd->bhts", q, k) * scale
-                scores = scores.masked_fill(causal[None, None, :, :], float("-inf"))
-                attn = torch.softmax(scores, dim=-1)
-                out = torch.einsum("bhts,bshd->bthd", attn, v).reshape(B, T, cfg.d_model)
+                out = _attend(q, k, v)
                 h = h + layer.self_attn.o_proj(out)
 
                 n2 = layer.norm2(h)
                 qc = layer.cross_attn.q_proj(n2).reshape(B, T, cfg.n_heads, dh)
                 kc = layer.cross_attn.k_proj(src).reshape(B, T, cfg.n_heads, dh)
                 vc = layer.cross_attn.v_proj(src).reshape(B, T, cfg.n_heads, dh)
-                cscores = torch.einsum("bthd,bshd->bhts", qc, kc) * scale
-                cscores = cscores.masked_fill(causal[None, None, :, :], float("-inf"))
-                cattn = torch.softmax(cscores, dim=-1)
-                cout = torch.einsum("bhts,bshd->bthd", cattn, vc).reshape(B, T, cfg.d_model)
+                cout = _attend(qc, kc, vc)
                 h = h + layer.cross_attn.o_proj(cout)
 
                 h = h + layer.mlp(layer.norm3(h))

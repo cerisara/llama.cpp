@@ -878,10 +878,89 @@ Work plan:
 
 All of the following TODOs must be run on Adastra!
 
-- [ ] TODO1: eval mistral5-nano on the tasks multi_turn and irrelevance from https://github.com/ShishirPatil/gorilla/tree/main/berkeley-function-call-leaderboard
+- [x] TODO1: eval mistral5-nano on the tasks multi_turn and irrelevance from https://github.com/ShishirPatil/gorilla/tree/main/berkeley-function-call-leaderboard (you'll need to download BFCL on Adastra; mistra5-nano has already been downloaded on adastra in a previous Pi session in this dir
 - [ ] TODO2: implement 100 procedural environments that ressemble the BFCL
   tasks to train a ladder; they must be hard enough so that our LLM can learn
-  something but easy enough so that our LLM can still generate a correct trajectory from time to time
+  something but easy enough so that our LLM can still generate a correct trajectory from time to time.
+  (20/100 done: `blackbox/environments/` with registry, native/JSON/XML
+  rendering, validation and `selftest`; RL runner `blackbox/rl_environments.py`
+  + Adastra `blackbox/adastra/rl_envs_adastra.py` / `rl_envs.sh`, first
+  10-env job `6439594` completed 2026-12-26; 10 new very-long-context
+  environments in `environments/long_context.py` with two padded tool outputs
+  each (~12-15k tokens/episode), `max_len=8192` default + SDPA/chunked eval;
+  20-env capture/train jobs `6442387`/`6442674` completed: 168,059 tokens,
+  final val loss 0.4144 acc 0.838 (best 0.3999/0.887 at step200),
+  artifacts under `$XP/data/rl_envs_long/`.)
+  Suggestions of tasks: Give the model an incomplete user prompt (e.g., "Book a
+flight to Paris" without a date) so it learns to ask the user for required
+arguments instead of hallucinating default values; Omit a required tool at Turn
+1 and inject it dynamically mid-conversation after the model explains what
+capability it lacks; Pad tool outputs (like large JSON payloads, search dumps,
+or file reads) with irrelevant noise so the model learns to extract exact IDs
+and parameters across long context windows; Train with varied system prompt
+templates, native tool-calling tokens, and raw JSON/XML prompt-based formatting
+so performance does not collapse when prompt wrappers change.
 - [ ] TODO3: train a ladder on top of mistral5-nano using the above blackbox approach (option 2)
-- [ ] TODO4: eval the ladder on BFCL for comparison
+- [x] TODO4: eval the ladder on BFCL for comparison (lr=1e-5 short-env ladder on Bshort: 40.0% multi-turn, 80.0% irrelevance, 32/60=53.33% total vs plain 62.5%/75.0%/40/60=66.67%; rerun with 8192-window 20-env long-context ladder step300 job 6443068: 57.5% multi-turn, 75.0% irrelevance, 38/60=63.33% total, long_context recovered 0%->60.0%; `blackbox/adastra/README.md`)
+
+---
+
+# BFCL Bshort subset (Mistral5-Nano eval)
+
+**Bshort** is the canonical fast BFCL V4 eval subset: **60 entries**,
+deterministic stratified random sample (seed `20261225`), designed to take
+**~30 min on 1× MI250X** including ~8 min model load.
+
+| category                  | Bshort count | source pool |
+| ------------------------- | -----------: | ----------: |
+| `irrelevance`             |           20 |         240 |
+| `multi_turn_base`         |           10 |         200 |
+| `multi_turn_miss_func`    |           10 |         200 |
+| `multi_turn_miss_param`   |           10 |         200 |
+| `multi_turn_long_context` |           10 |         187 |
+| **Total**                 |       **60** |       1,040 |
+
+The `multi_turn_long_context` pool excludes the 13 entries known to exceed
+32,768 tokens/slot, so Bshort runs with the standard 4 × 32k-context setup
+with no separate 131k single-slot repair.
+
+## Definition and launcher files
+
+| what                  | repo path                                 | Adastra path (`/lus/home/CT10/cad18201/ccerisara/...`) |
+| --------------------- | ----------------------------------------- | ------------------------------------------------------ |
+| exact Bshort ID list  | `blackbox/adastra/bfcl_subset_30min.json` | `bfcl/bfcl_subset_30min.json`                          |
+| Slurm runner          | `blackbox/adastra/bfcl_subset30.sh`       | `bfcl/bfcl_subset30.sh`                                |
+| BFCL server/driver    | `blackbox/adastra/bfcl_eval_adastra.py`   | `bfcl/bfcl_eval_adastra.py`                            |
+| Full-run etc. results | `blackbox/adastra/README.md`              | `bfcl/project_mistral5/score/`                         |
+
+## How to run Bshort
+
+```bash
+~/piadastra/bin/adastra-run 'sbatch /lus/home/CT10/cad18201/ccerisara/bfcl/bfcl_subset30.sh'
+```
+
+- Model: `NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL` (split GGUF at
+  `/lus/home/CT10/cad18201/ccerisara/ggufs/...-00001-of-00002.gguf`).
+- BFCL config: `mistral5-nano-FC` (already registered in the Adastra BFCL
+  checkout/venv), server `llama-server --jinja`, 4 slots × 32k context
+  (`--ctx 131072 --parallel 4`), `--num-threads 4`, `--predict 2048`.
+- Fresh project root: `.../bfcl/project_mistral5_subset30`; generates with
+  `--run-ids` and evaluates with `--partial-eval`.
+- Expected runtime: ~20 min multi-turn generation + ~1 min irrelevance +
+  ~8 min model load + ~25 s scoring ≈ **29–30 min**.
+
+## Recompute Bshort score from an existing full run (no model rerun)
+
+BFCL `*_score.json` files are JSONL:
+- line 1 = `{accuracy, correct_count, total_count}` summary;
+- each remaining line = one failed entry (has `id`).
+
+For each category, `subset_accuracy = (# selected IDs not in the failed-ID
+set) / (# selected IDs)`. Existing full-run reference scores and the Bshort
+baseline accuracy table live in `blackbox/adastra/README.md`:
+
+- **Bshort**: multi-turn **62.5 %** (25/40), irrelevance **75.0 %** (15/20),
+  all 60 entries **66.67 %** (40/60).
+- **Full set**: multi-turn **54.75 %**; base 63.00 %, miss_func 54.00 %,
+  miss_param 46.00 %, long_context 56.00 %, irrelevance 83.33 %.
 
