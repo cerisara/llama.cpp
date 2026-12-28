@@ -234,8 +234,9 @@ class StaticWeights:
         self.tied = bool(tied)
         self.n_vocab = int(self.output.shape[0])
         self.n_embd = int(self.output.shape[1])
-        self._output_t_f32 = np.ascontiguousarray(
-            self.output.T, dtype=np.float32)
+        # The fp32 transpose of the full vocab head is 3.2 GB for the 95B
+        # backbone; build it lazily only when the NumPy logits path is used.
+        self._output_t_f32 = None
         self._torch_output = None
         self._torch_device = None
         self._torch_dtype = None
@@ -308,8 +309,14 @@ class StaticWeights:
         h = np.asarray(hidden, dtype=np.float32)
         orig = h.shape[:-1]
         flat = h.reshape(-1, h.shape[-1])
-        out = flat @ self._output_t_f32
+        out = flat @ self._output_t_f32_cached()
         return out.reshape(orig + (self.n_vocab,))
+
+    def _output_t_f32_cached(self):
+        if self._output_t_f32 is None:
+            self._output_t_f32 = np.ascontiguousarray(
+                self.output.T, dtype=np.float32)
+        return self._output_t_f32
 
     def _torch_output_for(self, hidden):
         if self._torch_output is None or \
@@ -345,7 +352,7 @@ class StaticWeights:
         t2 = np.empty(n, dtype=np.int64)
         v1 = np.empty(n, dtype=np.float32)
         v2 = np.empty(n, dtype=np.float32)
-        out_t = self._output_t_f32
+        out_t = self._output_t_f32_cached()
         for s in range(0, n, max(1, chunk_rows)):
             e = min(n, s + max(1, chunk_rows))
             lo = flat[s:e] @ out_t

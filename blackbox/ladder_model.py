@@ -612,13 +612,23 @@ if _HAS_TORCH:
         def _project_input(self, x):
             return self.in_proj(x) if self.in_proj is not None else x
 
-        def _forward_full(self, x, lmid, llast, collect_caches=False):
+        def _forward_full(self, x, lmid, llast, collect_caches=False,
+                          select_rows=None):
             cfg = self.config
             squeeze = x.dim() == 2
             if squeeze:
                 x = x.unsqueeze(0)
                 lmid = lmid.unsqueeze(0)
                 llast = llast.unsqueeze(0)
+            # Inputs may arrive in fp16/bf16 (halves host/GPU transfer memory);
+            # compute in the module parameter dtype.
+            dt = self.ln_f.weight.dtype
+            if x.dtype != dt:
+                x = x.to(dt)
+            if lmid.dtype != dt:
+                lmid = lmid.to(dt)
+            if llast.dtype != dt:
+                llast = llast.to(dt)
             B, T, _ = x.shape
             h = self._project_input(x)
             dh = cfg.d_model // cfg.n_heads
@@ -673,10 +683,41 @@ if _HAS_TORCH:
                     caches["cross_k"].append(kc[0].detach().clone())
                     caches["cross_v"].append(vc[0].detach().clone())
             hn = self.ln_f(h)
-            bias = self.head(hn)
+            if select_rows is not None:
+                # Apply the frozen head only to the requested rows (typically
+                # the last valid row per batch entry) -> avoids the full
+                # (B, T, n_embd) bias tensor and its T x d_model x n_embd matmul.
+                rows = torch.arange(h.shape[0], device=h.device)
+                bias = self.head(hn[rows, select_rows])
+            else:
+                bias = self.head(hn)
             if squeeze:
                 return bias[0], h[0], caches
             return bias, h, caches
+
+        def forward_last(self, x, lmid, llast, lengths):
+            """Return (bias_last, h_last) for the last valid row per entry.
+
+            Same trunk as ``forward`` but the frozen head is applied only to
+            the selected row per batch entry.  ``lengths`` is a 1-D tensor of
+            valid (causal window) lengths, one per batch entry.
+            """
+            squeeze = x.dim() == 2
+            if squeeze:
+                x = x.unsqueeze(0)
+                lmid = lmid.unsqueeze(0)
+                llast = llast.unsqueeze(0)
+            lengths = torch.as_tensor(lengths, dtype=torch.long,
+                                      device=x.device).reshape(-1)
+            if squeeze:
+                lengths = lengths.expand(1)
+            idx = (lengths - 1).clamp_min(0)
+            bias, h, _ = self._forward_full(x, lmid, llast, select_rows=idx)
+            rows = torch.arange(x.shape[0], device=h.device)
+            h_last = h[rows, idx]
+            if squeeze:
+                return bias[0], h_last[0]
+            return bias, h_last
 
         def forward(self, x, lmid=None, llast=None, return_states=False):
             if llast is None and lmid is not None:
