@@ -173,7 +173,7 @@ params, zero-init head.
 - [x] **TODO3** eval ladder on BFCL Bshort — done; next: close gap to plain.
 - [x] **TODO4** reduce LR to 1E-6 and scale environments to 100, with good
   coverage difficult cases in particular: multi-turns, long context, with missing functions/arguments — done; 100 envs captured (490,712 tokens), lr=1e-6 600 steps (val 0.7935 / 84.75 %), Bshort 63.33 % (38/60), same as previous long-RL ckpt and still below plain 66.67 %. Follow-up lr=5e-6 1200 steps: val loss 0.6349 / acc 86.5 % (job 6452663) but Bshort dropped to 55.0 % (33/60), job 6454932.
-- [ ] train with online-GRPO on 32k-context with absolute RoPE: it does increase a lot the compute, but we book a full node (not shared) and exploit all GPUs in parallel
+- [ ] TODO5: train with online-GRPO on 32k-context with absolute RoPE
 
 ## 6. Gotchas / next steps
 
